@@ -1,0 +1,79 @@
+{
+  "project_name": "my-project",
+  "branch": "feat/auto-dev",
+  "spec_file": "docs/SPEC.md",
+  "tasks_file": "TASKS.md",
+  "auth": {
+    "forced_login_method": "chatgpt",
+    "strip_env": [
+      "OPENAI_API_KEY",
+      "CODEX_API_KEY"
+    ]
+  },
+  "models": {
+    "coordinator": {
+      "model": "gpt-6-luna",
+      "effort": "low"
+    },
+    "planner": {
+      "model": "gpt-6.2-sol",
+      "effort": "medium"
+    },
+    "builder": {
+      "model": "gpt-6.2-sol",
+      "effort": "medium"
+    },
+    "reviewer": {
+      "model": "gpt-6.2-sol",
+      "effort": "high"
+    },
+    "advisor_plan": {
+      "model": "gpt-6.2-astra",
+      "effort": "high"
+    },
+    "advisor_triage": {
+      "model": "gpt-6.2-astra",
+      "effort": "high"
+    },
+    "advisor_reviewer": {
+      "model": "gpt-6.2-astra",
+      "effort": "medium"
+    },
+    "advisor_final": {
+      "model": "gpt-6.2-astra",
+      "effort": "high"
+    }
+  },
+  "budgets": {
+    "max_review_rounds": 2,
+    "max_verify_failures": 2,
+    "max_advisor_attempts": 5,
+    "max_phase_cli_calls": 20,
+    "max_hook_blocks": 3,
+    "cli_timeout_seconds": 1800,
+    "test_timeout_seconds": 900,
+    "auto_accept_on_green_cap": false
+  },
+  "advisor_gates": {
+    "plan": true,
+    "final": true
+  },
+  "phases": [
+    {
+      "id": 1,
+      "name": "Phase 1 — Core Foundation",
+      "test_cmd": "python3 -m unittest discover -s tests/phase_01 -v",
+      "test_paths": [
+        "tests/phase_01"
+      ]
+    },
+    {
+      "id": 2,
+      "name": "Phase 2 — Feature Integration",
+      "test_cmd": "python3 -m unittest discover -s tests/phase_02 -v",
+      "test_paths": [
+        "tests/phase_02"
+      ]
+    }
+  ]
+}

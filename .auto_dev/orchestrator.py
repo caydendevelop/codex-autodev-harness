@@ -1,0 +1,1375 @@
+#!/usr/bin/env python3
+"""Generic Codex CLI AutoDev Harness Orchestrator.
+
+Features built in from production lessons:
+- Project-agnostic configuration via harness.json (any language, any number of phases).
+- Private state & receipts outside the Git repo with flock exclusive locking.
+- Unified hard budgets: max_advisor_attempts AND max_phase_cli_calls checked before every CLI call.
+- Anti-scope-creep 3-condition review rule applied to ALL phases.
+- Last-known-green Git tree tracking (last_green_tree) to guard against regressions.
+- Isolated candidate verification via git archive into a temp directory.
+- Built-in `promote --manual` command for clean conditional phase promotion with audit receipt.
+
+v1.2.3 hardening:
+- Gate integrity: .auto_dev/, .codex/ and harness.json are pinned to a baseline tree; a
+  candidate that changes them is never verified or promoted (owner re-pins with `pin`).
+- One TASKS.md parser shared with verify.py, so auto-check and --checklist always agree.
+- State is validated against the repository; `reset`, `adopt` and `run --fresh` replace
+  hand-editing, and `recover` exits the advisor_build_in_flight / advisor_stopped stages.
+- CLI and test runs are bounded by timeouts that kill the whole process group.
+
+v1.3 role split (the advisor decides, cheaper models do the rest):
+- coordinator investigates the repository (read-only notes, never the plan);
+- planner (the builder model by default) drafts the phase plan, read-only;
+- the advisor is called at three moments only: it gates the plan before it
+  closes, it triages repeated failures, and it reviews the whole work once
+  before the run completes. It never writes code.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import types
+import uuid
+
+VERSION = "1.3.0"
+SELF_DIR = Path(__file__).resolve().parent
+
+
+def _load_sibling(name: str):
+    """Load a module that sits next to this file, straight from its source.
+
+    `python3 -I` drops the script directory from sys.path, and compiling the
+    source ourselves means a stale or planted .pyc is never executed.
+    """
+    path = SELF_DIR / f"{name}.py"
+    module = types.ModuleType(f"harness_{name}")
+    module.__file__ = str(path)
+    exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), module.__dict__)
+    return module
+
+
+class _LazyModule:
+    """Sibling module loaded on first use.
+
+    The first use always comes after the startup integrity check, so a verify.py
+    that differs from the pinned baseline is reported before it is ever executed.
+    """
+
+    def __init__(self, name: str):
+        self._name = name
+        self._module = None
+
+    def __getattr__(self, attr: str):
+        if self._module is None:
+            self._module = _load_sibling(self._name)
+        return getattr(self._module, attr)
+
+
+verify = _LazyModule("verify")
+
+
+class Paused(Exception):
+    pass
+
+
+class OrchestratorError(Exception):
+    pass
+
+
+SCOPE_CRITERIA = (
+    "Request changes ONLY if ALL THREE conditions hold: "
+    "(1) violates an explicit acceptance criterion in the current Phase of TASKS.md or SPEC.md, "
+    "(2) has a concrete, reproducible failure scenario, and "
+    "(3) has direct evidence in the candidate tree. "
+    "Place non-blocking improvements into backlog; do not expand scope."
+)
+
+DELTA_REVIEW_RULE = (
+    "DELTA-ONLY RE-REVIEW (Round 2+): Verify ONLY whether the frozen Round-1 findings below "
+    "are fixed and whether any regression was introduced. Do NOT introduce new unrelated edge-case "
+    "findings on Round 2+; place any new hardening ideas into `backlog` and approve if Round-1 "
+    "blockers are resolved and tests pass."
+)
+
+PROTECTED_PATHS = (".auto_dev", ".codex", "harness.json")
+
+BUILDER_GATE_RULE = (
+    "Do NOT modify harness.json, .auto_dev/ or .codex/: they are pinned, and the run pauses "
+    "for the owner if they change. Do not weaken or delete tests that belong to earlier phases."
+)
+
+DEFAULT_BUDGETS = {
+    "max_review_rounds": 2,
+    "max_verify_failures": 2,
+    "max_advisor_attempts": 5,
+    "max_phase_cli_calls": 20,
+    "max_hook_blocks": 3,
+    "cli_timeout_seconds": 1800,
+    "test_timeout_seconds": 900,
+}
+
+REVIEW_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "decision": {"type": "string", "enum": ["approve", "changes_requested"]},
+        "findings": {"type": "string"},
+        "blocked_criteria": {"type": "array", "items": {"type": "string"}},
+        "backlog": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["decision", "findings", "blocked_criteria", "backlog"],
+    "additionalProperties": False,
+}
+
+# Roles added in v1.3 fall back to an existing role when harness.json predates them.
+ROLE_FALLBACKS = {
+    "planner": "builder",
+    "advisor_plan": "advisor_triage",
+    "advisor_final": "advisor_triage",
+}
+
+DEFAULT_ADVISOR_GATES = {"plan": True, "final": True}
+
+PLAN_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "decision": {"type": "string", "enum": ["approve", "revise"]},
+        "findings": {"type": "string"},
+        "amendments": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["decision", "findings", "amendments"],
+    "additionalProperties": False,
+}
+
+TRIAGE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "decision": {"type": "string", "enum": ["repair", "stop"]},
+        "findings": {"type": "string"},
+    },
+    "required": ["decision", "findings"],
+    "additionalProperties": False,
+}
+
+
+def atomic_write(path: Path, text: str):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            out.write(text)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def _kill_group(proc: subprocess.Popen):
+    """Terminate proc and everything else in its process group.
+
+    SIGKILL is sent to the group even when the leader already exited after
+    SIGTERM: that is deliberate, to reap descendants that ignore SIGTERM. When
+    nothing is left in the group, killpg raises ESRCH and the loop stops.
+    """
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(proc.pid, sig)
+        except OSError:
+            break
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            continue
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=5)
+
+
+def run_bounded(cmd: list[str], *, cwd: Path, timeout: float, env: dict | None = None,
+                input_text: str | None = None, stdout_path: Path | None = None,
+                stderr_path: Path | None = None) -> tuple[int | None, str, str, bool]:
+    """Run cmd in its own process group with a hard timeout.
+
+    stdout and stderr go to two separate files as they are produced (temp files
+    when no path is given), so nothing blocks on a pipe held open by a
+    grandchild. On timeout, or if the orchestrator itself is interrupted, the
+    whole group is killed.
+    Returns (returncode, stdout, stderr, timed_out).
+    """
+    with contextlib.ExitStack() as stack:
+        out_sink = stack.enter_context(open(stdout_path, "w+b") if stdout_path else tempfile.TemporaryFile())
+        err_sink = stack.enter_context(open(stderr_path, "w+b") if stderr_path else tempfile.TemporaryFile())
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd),
+            env=env,
+            stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+            stdout=out_sink,
+            stderr=err_sink,
+            start_new_session=True,
+        )
+        timed_out = False
+        try:
+            proc.communicate(input=input_text.encode("utf-8") if input_text is not None else None,
+                             timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _kill_group(proc)
+        except BaseException:
+            _kill_group(proc)
+            raise
+        finally:
+            if proc.stdin:
+                with contextlib.suppress(OSError):
+                    proc.stdin.close()
+        out_sink.seek(0)
+        err_sink.seek(0)
+        # Universal newlines, as subprocess's text=True gave in v1.2.2.
+        stdout = out_sink.read().decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+        stderr = err_sink.read().decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    return proc.returncode, stdout, stderr, timed_out
+
+
+class Harness:
+    def __init__(self, repo: Path, state_root: Path | None = None, codex_bin: str | None = None):
+        self.repo = repo.resolve()
+        cfg_path = self.repo / "harness.json"
+        if not cfg_path.is_file():
+            raise OrchestratorError(f"harness.json not found in {self.repo}")
+        self.cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        self.key = hashlib.sha256(os.fsencode(self.repo)).hexdigest()[:24]
+        base_state = state_root or Path(
+            os.environ.get(
+                "CODEX_HARNESS_STATE_ROOT",
+                str(Path.home() / ".local/state/codex-autodev-harness"),
+            )
+        )
+        self.state_dir = Path(base_state) / self.key
+        self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.state_path = self.state_dir / "state.json"
+        self.lock_path = self.state_dir / "run.lock"
+        self.codex_bin = codex_bin or os.environ.get("CODEX_CLI_BIN", "codex")
+        self.validate_config()
+        self.phases = sorted(self.cfg["phases"], key=lambda p: int(p["id"]))
+        self.phase_ids = [int(p["id"]) for p in self.phases]
+
+    def validate_config(self):
+        phases = self.cfg.get("phases")
+        if not isinstance(phases, list) or not phases:
+            raise OrchestratorError("harness.json must define a non-empty `phases` list")
+        seen = set()
+        for phase in phases:
+            try:
+                pid = int(phase["id"])
+            except (KeyError, TypeError, ValueError) as err:
+                raise OrchestratorError(f"Invalid phase entry in harness.json: {phase!r}") from err
+            if pid in seen:
+                raise OrchestratorError(f"Duplicate phase id {pid} in harness.json")
+            seen.add(pid)
+            paths = phase.get("test_paths", [])
+            if not isinstance(paths, list) or not all(isinstance(p, str) and p for p in paths):
+                raise OrchestratorError(f"Phase {pid}: `test_paths` must be a list of paths")
+            for path in paths:
+                if Path(path).is_absolute() or ".." in Path(path).parts:
+                    raise OrchestratorError(f"Phase {pid}: test path {path!r} must stay inside the repository")
+        gates = self.cfg.get("advisor_gates", {})
+        if not isinstance(gates, dict) or any(
+            k not in DEFAULT_ADVISOR_GATES or not isinstance(v, bool) for k, v in gates.items()
+        ):
+            raise OrchestratorError(
+                f"`advisor_gates` must map {sorted(DEFAULT_ADVISOR_GATES)} to true/false, got {gates!r}"
+            )
+        models = self.cfg.get("models", {})
+        for role in ("coordinator", "builder", "reviewer", "advisor_triage", "advisor_reviewer"):
+            if not isinstance(models.get(role), dict) or not {"model", "effort"} <= set(models[role]):
+                raise OrchestratorError(f"harness.json `models.{role}` needs `model` and `effort`")
+        for role in ("planner", "advisor_plan", "advisor_final"):
+            if role in models and (not isinstance(models[role], dict) or not {"model", "effort"} <= set(models[role])):
+                raise OrchestratorError(f"harness.json `models.{role}` needs `model` and `effort`")
+
+    def gate_enabled(self, name: str) -> bool:
+        return bool(self.cfg.get("advisor_gates", {}).get(name, DEFAULT_ADVISOR_GATES[name]))
+
+    def role_config(self, role: str) -> dict:
+        models = self.cfg["models"]
+        if role in models:
+            return models[role]
+        return models[ROLE_FALLBACKS[role]]
+
+    def is_last_phase(self, phase: int) -> bool:
+        return phase == self.phase_ids[-1]
+
+    # ------------------------------------------------------------------ git
+
+    def git(self, *args, env=None, check=True) -> str:
+        res = subprocess.run(
+            ["git", *args],
+            cwd=str(self.repo),
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        if check and res.returncode != 0:
+            raise OrchestratorError(f"git {' '.join(args)} failed: {res.stderr.strip()}")
+        return res.stdout.strip()
+
+    def object_exists(self, oid: str, kind: str) -> bool:
+        res = subprocess.run(
+            ["git", "cat-file", "-e", f"{oid}^{{{kind}}}"],
+            cwd=str(self.repo),
+            capture_output=True,
+        )
+        return res.returncode == 0
+
+    def snapshot_tree(self) -> str:
+        with tempfile.TemporaryDirectory(prefix="harness-idx-") as td:
+            idx = str(Path(td) / "index")
+            env = dict(os.environ, GIT_INDEX_FILE=idx)
+            self.git("add", "-A", env=env)
+            return self.git("write-tree", env=env)
+
+    def save_ref(self, name: str, tree_id: str):
+        self.git("update-ref", f"refs/codex-harness/{self.key}/{name}", tree_id)
+
+    def tree_changes(self, old: str, new: str, paths) -> list[str]:
+        """Files under `paths` that differ between two trees, as "<status>\\t<path>" lines.
+
+        Bytecode caches are ignored: harness code always runs from source, so a
+        __pycache__ entry cannot change what the gate executes.
+        """
+        paths = [p for p in paths if p]
+        if not paths:
+            return []
+        out = self.git("diff-tree", "-r", "--name-status", "--no-renames", old, new, "--", *paths)
+        changes = []
+        for line in out.splitlines():
+            status, _, path = line.partition("\t")
+            if not path or "__pycache__" in Path(path).parts or path.endswith((".pyc", ".pyo")):
+                continue
+            changes.append(f"{status}\t{path}")
+        return changes
+
+    # ---------------------------------------------------------------- state
+
+    @contextlib.contextmanager
+    def locked(self):
+        with self.lock_path.open("w") as lock_file:
+            try:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as err:
+                raise Paused("Another orchestrator instance holds the lock.") from err
+            yield
+
+    def load_state(self) -> dict | None:
+        if not self.state_path.exists():
+            return None
+        return json.loads(self.state_path.read_text(encoding="utf-8"))
+
+    def save_state(self, state: dict):
+        atomic_write(self.state_path, json.dumps(state, indent=2, sort_keys=True) + "\n")
+
+    def state_problem(self, state: dict) -> str | None:
+        """Why this state cannot belong to this repository/config, or None if it can."""
+        base = state.get("base")
+        if not base or not self.object_exists(base, "commit"):
+            return f"its base commit {str(base)[:12]} does not exist in this repository"
+        prev = state.get("previous_tree")
+        if not prev or not self.object_exists(prev, "tree"):
+            return f"its previous_tree {str(prev)[:12]} does not exist in this repository"
+        return None
+
+    def require_usable_state(self, state: dict):
+        problem = self.state_problem(state)
+        if problem:
+            raise OrchestratorError(
+                f"State in {self.state_dir} does not belong to this repository: {problem}. "
+                "It was most likely left behind by another repository at the same path. "
+                "Run `orchestrator.py reset --yes` to archive it and start from the first phase."
+            )
+        if state.get("stage") != "completed" and state.get("phase") not in self.phase_ids:
+            raise OrchestratorError(
+                f"State is at Phase {state.get('phase')}, which harness.json no longer defines "
+                f"(phases: {self.phase_ids}). Restore the phase or run `orchestrator.py reset --yes`."
+            )
+        # Keep the trees this state depends on reachable, so `git gc` cannot prune them.
+        self.save_ref("state-previous-tree", state["previous_tree"])
+
+    def find_moved_state(self) -> tuple[Path, dict] | None:
+        """State stored under another path key whose history exists in this repository."""
+        for other in sorted(self.state_dir.parent.iterdir()):
+            if other == self.state_dir or not (other / "state.json").is_file():
+                continue
+            try:
+                state = json.loads((other / "state.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(state, dict) or self.state_problem(state) is not None:
+                continue
+            recorded = state.get("repo_path")
+            if recorded and Path(recorded) != self.repo and (Path(recorded) / ".git").exists():
+                # The original checkout is still there, so this is a second clone
+                # sharing history (e.g. from the same template), not a move.
+                continue
+            return other, state
+        return None
+
+    def ensure_baseline(self, state: dict):
+        if state.get("harness_baseline"):
+            return
+        tree = self.snapshot_tree()
+        state["harness_baseline"] = tree
+        self.save_ref("harness-baseline", tree)
+        self.save_state(state)
+        print("Pinned the harness baseline for a state created by an older harness version.", flush=True)
+
+    def assert_harness_intact(self, state: dict, tree_id: str):
+        baseline = state["harness_baseline"]
+        changes = self.tree_changes(baseline, tree_id, PROTECTED_PATHS)
+        if not changes:
+            return
+        listing = "\n".join(f"  {c}" for c in changes[:20])
+        if len(changes) > 20:
+            listing += f"\n  ... and {len(changes) - 20} more"
+        raise Paused(
+            "Protected harness files differ from the pinned baseline "
+            "(harness.json, .auto_dev/, .codex/); nothing was verified or promoted:\n"
+            f"{listing}\n"
+            "If the Builder changed them, restore them (delete files marked A, and for the rest: "
+            f"`git restore --source={baseline} --worktree -- <path>`) and resume. "
+            'If you changed them yourself, accept the new versions with `orchestrator.py pin "<reason>"`.'
+        )
+
+    def gate_warnings(self, state: dict, candidate: str) -> list[str]:
+        """Changes that can weaken the acceptance gate without touching protected files."""
+        previous = state["previous_tree"]
+        phase = state["phase"]
+        warnings = []
+        frozen = [p for ph in self.phases if int(ph["id"]) < phase for p in ph.get("test_paths", [])]
+        changed = self.tree_changes(previous, candidate, frozen)
+        if changed:
+            warnings.append(
+                "Tests owned by earlier phases changed in this phase: "
+                + ", ".join(c.replace("\t", " ") for c in changed[:10])
+            )
+        spec_file = self.cfg.get("spec_file", "docs/SPEC.md")
+        if self.tree_changes(previous, candidate, [spec_file]):
+            warnings.append(f"The specification file {spec_file} changed in this phase.")
+        tasks_file = self.cfg.get("tasks_file", "TASKS.md")
+        old_tasks = self.git("show", f"{previous}:{tasks_file}", check=False)
+        new_tasks = self.git("show", f"{candidate}:{tasks_file}", check=False)
+        if verify.normalize_checkboxes(old_tasks) != verify.normalize_checkboxes(new_tasks):
+            warnings.append(f"The wording of {tasks_file} changed in this phase (beyond checkbox state).")
+        return warnings
+
+    # -------------------------------------------------------------- budgets
+
+    def budget(self, key: str, env_override: str) -> int:
+        raw = os.environ.get(env_override) or self.cfg.get("budgets", {}).get(key, DEFAULT_BUDGETS[key])
+        try:
+            value = int(raw)
+        except (TypeError, ValueError) as err:
+            raise OrchestratorError(f"Budget {key} must be an integer, got {raw!r}") from err
+        minimum = 1 if key.endswith("_timeout_seconds") else 0
+        if value < minimum:
+            raise OrchestratorError(f"Budget {key} must be >= {minimum}, got {value}")
+        return value
+
+    def check_cli_budget(self, state: dict):
+        max_calls = self.budget("max_phase_cli_calls", "AUTO_DEV_MAX_PHASE_CLI_CALLS")
+        used = int(state.get("phase_cli_calls", 0))
+        if used >= max_calls:
+            raise Paused(
+                f"Reached max CLI calls ({max_calls}) for Phase {state['phase']}. "
+                "Inspect logs/state before raising AUTO_DEV_MAX_PHASE_CLI_CALLS."
+            )
+
+    def check_advisor_budget(self, state: dict):
+        max_adv = self.budget("max_advisor_attempts", "AUTO_DEV_MAX_ADVISOR_ATTEMPTS")
+        used = int(state.get("advisor_attempt", 0))
+        if used >= max_adv:
+            raise Paused(
+                f"Reached max advisor attempts ({max_adv}) for Phase {state['phase']}. "
+                "Stopping to prevent quota loop."
+            )
+
+    def clean_env(self, extra: dict | None = None, base: dict | None = None) -> dict:
+        env = dict(os.environ if base is None else base)
+        for var in self.cfg.get("auth", {}).get("strip_env", []):
+            env.pop(var, None)
+        if extra:
+            env.update(extra)
+        return env
+
+    # ---------------------------------------------------------------- roles
+
+    def invoke_role(self, state: dict, role: str, prompt: str, schema: dict | None = None,
+                    run_id: str | None = None) -> str:
+        self.check_cli_budget(state)
+        role_cfg = self.role_config(role)
+        model = role_cfg["model"]
+        effort = role_cfg["effort"]
+        phase = state["phase"]
+        timeout = self.budget("cli_timeout_seconds", "AUTO_DEV_CLI_TIMEOUT")
+        print(f"Phase {phase}: {role} · {model} · {effort}", flush=True)
+
+        call_id = run_id or uuid.uuid4().hex[:12]
+        run_dir = self.state_dir / f"p{phase}-{role}-{call_id}"
+        run_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        result_file = run_dir / "result.txt"
+        log_file = run_dir / "cli.log"
+        stdout_file = run_dir / "cli.stdout.log"
+        stderr_file = run_dir / "cli.stderr.log"
+
+        cmd = [*shlex.split(self.codex_bin), "exec"]
+        forced = self.cfg.get("auth", {}).get("forced_login_method")
+        if forced:
+            cmd += ["-c", f'forced_login_method="{forced}"']
+        cmd += ["-c", f'model_reasoning_effort="{effort}"', "--model", model]
+        # Only the builder writes. Every other role, the advisor included, is read-only.
+        cmd += ["--sandbox", "workspace-write" if role == "builder" else "read-only"]
+
+        if schema is not None:
+            schema_file = run_dir / "schema.json"
+            schema_file.write_text(json.dumps(schema, indent=2), encoding="utf-8")
+            cmd += ["--output-schema", str(schema_file)]
+        cmd += ["-o", str(result_file), "-"]
+
+        # The Stop Hook only gates sessions that carry these variables. Read-only
+        # roles cannot fix tests, so they never get them and the hook lets them stop.
+        hook_env = {}
+        if role == "builder":
+            hook_env = {
+                "AUTO_DEV_RUN_ID": call_id,
+                "AUTO_DEV_PHASE": str(phase),
+                "AUTO_DEV_STATE_DIR": str(self.state_dir),
+                "AUTO_DEV_MAX_HOOK_BLOCKS": str(self.budget("max_hook_blocks", "AUTO_DEV_MAX_HOOK_BLOCKS")),
+                "AUTO_DEV_TEST_TIMEOUT": str(self.budget("test_timeout_seconds", "AUTO_DEV_TEST_TIMEOUT")),
+            }
+        # The CLI needs none of the owner's AUTO_DEV_* overrides; dropping them all
+        # also stops a stale AUTO_DEV_RUN_ID in the shell from arming the hook.
+        stripped = {k: v for k, v in os.environ.items() if not k.startswith("AUTO_DEV_")}
+
+        state["phase_cli_calls"] = int(state.get("phase_cli_calls", 0)) + 1
+        self.save_state(state)
+
+        try:
+            returncode, stdout, stderr, timed_out = run_bounded(
+                cmd,
+                cwd=self.repo,
+                env=self.clean_env(hook_env, base=stripped),
+                input_text=prompt,
+                timeout=timeout,
+                stdout_path=stdout_file,
+                stderr_path=stderr_file,
+            )
+        except FileNotFoundError as err:
+            state["phase_cli_calls"] -= 1
+            self.save_state(state)
+            raise OrchestratorError(
+                f"Codex CLI not found ({cmd[0]!r}). Install it or set CODEX_CLI_BIN."
+            ) from err
+        finally:
+            # Every exit path (including interrupts): cli.log in the v1.2.2 format,
+            # built from the live files, which stay in place.
+            self._write_cli_log(log_file, stdout_file, stderr_file)
+        if timed_out:
+            raise Paused(
+                f"{role} CLI timed out after {timeout}s (cli_timeout_seconds) and was terminated. "
+                f"Inspect {log_file}"
+            )
+        if returncode != 0:
+            raise Paused(f"{role} CLI exited {returncode}. Inspect {log_file}")
+        if result_file.exists():
+            return result_file.read_text(encoding="utf-8").strip()
+        return stdout.strip()
+
+    @staticmethod
+    def _write_cli_log(log_file: Path, stdout_file: Path, stderr_file: Path):
+        def read(path: Path) -> str:
+            try:
+                return path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                return ""
+        with contextlib.suppress(OSError):
+            log_file.write_text(read(stdout_file) + "\n--- STDERR ---\n" + read(stderr_file), encoding="utf-8")
+
+    def auto_check_tasks(self, phase: int) -> bool:
+        """Automatically check off Phase N boxes in TASKS.md once isolated tests pass."""
+        tasks_path = self.repo / self.cfg.get("tasks_file", "TASKS.md")
+        if not tasks_path.is_file():
+            return False
+        new_text, changed = verify.check_off_phase(tasks_path.read_text(encoding="utf-8"), phase)
+        if changed:
+            atomic_write(tasks_path, new_text)
+        return bool(changed)
+
+    def verify_isolated(self, state: dict, tree_id: str, phase: int, mode: str = "checklist") -> tuple[bool, str]:
+        # Checked here, on the exact tree being verified, so that no verdict can
+        # ever come from a verifier or test_cmd the Builder has rewritten.
+        self.assert_harness_intact(state, tree_id)
+        timeout = self.budget("test_timeout_seconds", "AUTO_DEV_TEST_TIMEOUT")
+        with tempfile.TemporaryDirectory(prefix="harness-verify-") as td:
+            dest = Path(td) / "tree"
+            dest.mkdir()
+            # Not `git archive`: it honours export-ignore / export-subst from the
+            # tree's own .gitattributes, so a candidate could hide failing tests
+            # from its own verification. checkout-index writes every file in the tree.
+            env = dict(os.environ, GIT_INDEX_FILE=str(Path(td) / "index"))
+            for cmd in (["git", "read-tree", tree_id], ["git", "checkout-index", "-a", "-f", f"--prefix={dest}/"]):
+                res = subprocess.run(cmd, cwd=str(self.repo), env=env, capture_output=True)
+                if res.returncode != 0:
+                    return False, res.stderr.decode(errors="replace")
+            returncode, stdout, stderr, timed_out = run_bounded(
+                ["bash", str(dest / ".auto_dev" / "verify.sh"), str(phase), f"--{mode}"],
+                cwd=dest,
+                timeout=timeout,
+            )
+            output = stdout + "\n" + stderr
+            if timed_out:
+                return False, (
+                    output.strip()[-3000:]
+                    + f"\nVerification timed out after {timeout}s (test_timeout_seconds) and was terminated."
+                )
+            return returncode == 0, output.strip()
+
+    def read_project_context(self) -> tuple[str, str]:
+        spec = (self.repo / self.cfg.get("spec_file", "docs/SPEC.md")).read_text(encoding="utf-8")
+        tasks = (self.repo / self.cfg.get("tasks_file", "TASKS.md")).read_text(encoding="utf-8")
+        return spec, tasks
+
+    def parse_json_decision(self, raw: str, allowed: tuple[str, ...]) -> dict:
+        try:
+            data = json.loads(raw)
+        except ValueError as err:
+            raise Paused(f"Invalid decision receipt (non-JSON): {err}") from err
+        if not isinstance(data, dict) or data.get("decision") not in allowed:
+            raise Paused(f"Invalid decision receipt: {data!r}")
+        if not isinstance(data.get("findings"), str):
+            raise Paused("Invalid decision receipt: missing findings string")
+        return data
+
+    def init_state(self) -> dict:
+        branch = self.git("rev-parse", "--abbrev-ref", "HEAD")
+        expected = self.cfg.get("branch")
+        if expected and branch != expected:
+            raise OrchestratorError(f"Expected branch {expected!r}, found {branch!r}")
+        base_commit = self.git("rev-parse", "HEAD")
+        base_tree = self.snapshot_tree()
+        state = {
+            "project": self.cfg.get("project_name", self.repo.name),
+            "harness_version": VERSION,
+            "repo_path": str(self.repo),
+            "branch": branch,
+            "base": base_commit,
+            "harness_baseline": base_tree,
+            "phase": self.phase_ids[0],
+            "stage": "build",
+            "reviews": 0,
+            "build_sessions": 0,
+            "advisor_attempt": 0,
+            "phase_cli_calls": 0,
+            "previous_tree": base_tree,
+            "last_green_tree": base_tree,
+            "candidate": base_tree,
+            "feedback": "",
+            "history": [],
+        }
+        self.save_ref("harness-baseline", base_tree)
+        self.save_ref("state-previous-tree", base_tree)
+        self.save_state(state)
+        return state
+
+    def promote_state(self, state: dict, candidate: str, policy: str):
+        phase = state["phase"]
+        state["history"].append(
+            {
+                "phase": phase,
+                "round": state.get("reviews", 0) + 1,
+                "decision": "approve",
+                "candidate": candidate,
+                "policy": policy,
+                "timestamp": int(time.time()),
+            }
+        )
+        self.save_ref(f"p{phase}-promoted", candidate)
+        self.save_ref("state-previous-tree", candidate)
+        idx = self.phase_ids.index(phase)
+        state.pop("final_rejection", None)
+        if idx + 1 >= len(self.phase_ids):
+            state.update(stage="completed", candidate=candidate, previous_tree=candidate, last_green_tree=candidate)
+        else:
+            next_phase = self.phase_ids[idx + 1]
+            state.update(
+                phase=next_phase,
+                stage="build",
+                previous_tree=candidate,
+                last_green_tree=candidate,
+                candidate=candidate,
+                reviews=0,
+                build_sessions=0,
+                advisor_attempt=0,
+                phase_cli_calls=0,
+                feedback="",
+                verify_failures=0,
+            )
+            for k in ("brief", "advisor_input", "review_role", "last_unfinished_receipt", "r1_findings",
+                      "context", "plan_draft", "final_candidate", "final_from_role", "last_verify_out"):
+                state.pop(k, None)
+        self.save_state(state)
+
+    def open_state(self, fresh: bool = False) -> dict:
+        """Load (or create) the state for this repository and check it is safe to use."""
+        state = self.load_state()
+        if state is None:
+            moved = None if fresh else self.find_moved_state()
+            if moved:
+                other_dir, other = moved
+                raise OrchestratorError(
+                    f"No state exists for this path, but {other_dir} holds state for this repository "
+                    f"(recorded path: {other.get('repo_path', 'unknown')}, Phase {other.get('phase')}, "
+                    f"stage {other.get('stage')}). If the repository was moved or renamed, continue with "
+                    f"`orchestrator.py adopt {other_dir}`. To start a separate run from the first phase "
+                    "here, use `orchestrator.py run --fresh`."
+                )
+            state = self.init_state()
+        else:
+            if fresh:
+                raise OrchestratorError(
+                    "--fresh only applies when this path has no state yet. "
+                    "Use `orchestrator.py reset --yes` to archive the existing state first."
+                )
+            self.require_usable_state(state)
+        self.ensure_baseline(state)
+        return state
+
+    def run_loop(self, fresh: bool = False):
+        with self.locked():
+            state = self.open_state(fresh)
+            if state["stage"] != "completed":
+                self.assert_harness_intact(state, self.snapshot_tree())
+            while state["stage"] != "completed":
+                # Re-read each step: auto-checking edits TASKS.md, and later
+                # phases must see the boxes earlier phases have ticked.
+                spec, tasks = self.read_project_context()
+                phase = state["phase"]
+                stage = state["stage"]
+
+                if stage == "advisor_build_in_flight":
+                    raise Paused(
+                        "Advisor repair outcome unknown (the previous run was interrupted mid-repair); "
+                        "no automatic replay. Inspect the working tree, then run "
+                        "`orchestrator.py recover --retry` to replay the repair or "
+                        "`orchestrator.py recover --verify` to verify the tree as it is."
+                    )
+                if stage == "advisor_stopped":
+                    raise Paused(
+                        "Advisor escalation stopped: " + state.get("feedback", "")
+                        + " | Run `orchestrator.py recover --retry` to request a new triage, "
+                        "or `promote --manual` to accept the phase."
+                    )
+
+                if stage == "handoff":
+                    max_adv = self.budget("max_advisor_attempts", "AUTO_DEV_MAX_ADVISOR_ATTEMPTS")
+                    auto_green = os.environ.get(
+                        "AUTO_DEV_AUTO_ACCEPT_ON_GREEN_CAP",
+                        "1" if self.cfg.get("budgets", {}).get("auto_accept_on_green_cap", False) else "0",
+                    ) == "1"
+                    if int(state.get("advisor_attempt", 0)) >= max_adv:
+                        cur_tree = self.snapshot_tree()
+                        if auto_green:
+                            ok_green, green_out = self.verify_isolated(state, cur_tree, phase, mode="all-suites")
+                            if ok_green:
+                                if self.auto_check_tasks(phase):
+                                    cur_tree = self.snapshot_tree()
+                                warnings = self.gate_warnings(state, cur_tree)
+                                if state.get("final_rejection"):
+                                    # Green tests do not answer the advisor's final findings.
+                                    print(
+                                        f"Not auto-accepting Phase {phase}: the final advisor review requested "
+                                        "changes that no review has cleared since.",
+                                        flush=True,
+                                    )
+                                elif warnings:
+                                    print(
+                                        f"Not auto-accepting Phase {phase}: gate integrity warnings need the owner:\n"
+                                        + "\n".join(f"  - {w}" for w in warnings),
+                                        flush=True,
+                                    )
+                                elif self.is_last_phase(phase) and self.gate_enabled("final"):
+                                    print(
+                                        f"Reached max advisor attempts ({max_adv}) with green tests for Phase {phase}; "
+                                        "auto-accept is handing over to the final advisor review.",
+                                        flush=True,
+                                    )
+                                    state.update(
+                                        stage="final_review",
+                                        final_candidate=cur_tree,
+                                        final_from_role="auto-accept-on-green-cap",
+                                        last_verify_out=green_out[-1500:],
+                                    )
+                                    self.save_state(state)
+                                    continue
+                                else:
+                                    print(
+                                        f"Reached max advisor attempts ({max_adv}) with green tests for Phase {phase}; auto-accepting and promoting.",
+                                        flush=True,
+                                    )
+                                    self.promote_state(state, cur_tree, policy="auto-accept-on-green-cap")
+                                    continue
+                        self.check_advisor_budget(state)
+                    candidate = self.snapshot_tree()
+                    # The attempt is only consumed once triage has answered, so a
+                    # transient CLI failure here does not burn advisor budget.
+                    attempt_no = int(state.get("advisor_attempt", 0)) + 1
+                    state["advisor_input"] = candidate
+                    self.save_ref(f"p{phase}-advisor-input-{attempt_no}", candidate)
+                    self.save_state(state)
+                    triage_prompt = (
+                        f"Plan the next repair for Phase {phase}. {SCOPE_CRITERIA}\n"
+                        f"Last feedback:\n{state.get('feedback', '')}\n\nTASKS:\n{tasks}"
+                    )
+                    raw = self.invoke_role(state, "advisor_triage", triage_prompt, schema=TRIAGE_SCHEMA)
+                    decision = self.parse_json_decision(raw, ("repair", "stop"))
+                    state["advisor_attempt"] = attempt_no
+                    atomic_write(
+                        self.state_dir / f"p{phase}-advisor-triage-{attempt_no}.json",
+                        json.dumps(decision, indent=2, ensure_ascii=False) + "\n",
+                    )
+                    if decision["decision"] == "stop":
+                        state.update(stage="advisor_stopped", feedback=decision["findings"])
+                        self.save_state(state)
+                        raise Paused(
+                            "Advisor stopped: " + decision["findings"]
+                            + " | Run `orchestrator.py recover --retry` to request a new triage."
+                        )
+                    state.update(stage="advisor_build", feedback=decision["findings"])
+                    self.save_state(state)
+                    continue
+
+                if stage == "final_review":
+                    self.final_review(state, spec, tasks)
+                    continue
+
+                if "brief" not in state:
+                    self.plan_phase(state, spec, tasks)
+
+                if stage in ("build", "advisor_build"):
+                    escalated = stage == "advisor_build"
+                    if escalated:
+                        state["stage"] = "advisor_build_in_flight"
+                        self.save_state(state)
+                    run_id = uuid.uuid4().hex[:16]
+                    build_prompt = (
+                        f"Implement Phase {phase} according to the plan and pass `.auto_dev/verify.sh {phase} --suite-only` (TASKS.md boxes are checked automatically once tests pass).\n"
+                        f"{BUILDER_GATE_RULE}\n"
+                        f"Plan:\n{state['brief']}\n"
+                        f"Investigation notes:\n{state.get('context', '')}\n"
+                        f"Feedback:\n{state.get('feedback', '')}\nTASKS:\n{tasks}"
+                    )
+                    try:
+                        self.invoke_role(state, "builder", build_prompt, run_id=run_id)
+                    except (Paused, OrchestratorError):
+                        # The CLI failed, timed out or was never started: the outcome is
+                        # known (no finished repair), so the same repair can be replayed.
+                        if escalated:
+                            state["stage"] = "advisor_build"
+                            self.save_state(state)
+                        raise
+                    state["build_sessions"] = int(state.get("build_sessions", 0)) + 1
+
+                    next_stage = "advisor_verify" if escalated else "verify"
+                    receipt_path = self.state_dir / "hook-receipts" / f"stop-{run_id}.json"
+                    if receipt_path.exists():
+                        rec = json.loads(receipt_path.read_text(encoding="utf-8"))
+                        if rec.get("status") == "exhausted":
+                            print(
+                                f"Builder Stop Hook reported exhausted after {rec.get('blocks')} blocks. Returning to advisor.",
+                                flush=True,
+                            )
+                            next_stage = "handoff"
+                            state.update(
+                                feedback=f"Builder Stop Hook exhausted: {rec.get('last_error', '')}",
+                                last_unfinished_receipt=receipt_path.name,
+                            )
+                    # Record that the Builder finished before anything else can pause the run.
+                    state["stage"] = next_stage
+                    self.save_state(state)
+                    self.assert_harness_intact(state, self.snapshot_tree())
+                    continue
+
+                if stage in ("verify", "advisor_verify"):
+                    escalated = stage == "advisor_verify"
+                    candidate = self.snapshot_tree()
+                    suites_ok, verify_out = self.verify_isolated(state, candidate, phase, mode="all-suites")
+                    if suites_ok:
+                        if self.auto_check_tasks(phase):
+                            candidate = self.snapshot_tree()
+                        state["last_green_tree"] = candidate
+                        self.save_ref(f"p{phase}-last-green", candidate)
+                        ok, verify_out = self.verify_isolated(state, candidate, phase, mode="checklist")
+                    else:
+                        ok = False
+                    if not ok:
+                        feedback = f"Isolated verification failed:\n{verify_out[-1200:]}"
+                        if escalated:
+                            state.update(stage="handoff", feedback=feedback)
+                        else:
+                            failures = int(state.get("verify_failures", 0)) + 1
+                            limit = self.budget("max_verify_failures", "AUTO_DEV_MAX_VERIFY_FAILURES")
+                            if limit and failures >= limit:
+                                # Repeated failure is one of the advisor's three moments: do not
+                                # rely on the Stop Hook alone to notice it.
+                                print(
+                                    f"Phase {phase}: isolated verification failed {failures} times in a row; "
+                                    "handing off to the advisor.",
+                                    flush=True,
+                                )
+                                state.update(stage="handoff", feedback=feedback, verify_failures=0)
+                            else:
+                                state.update(stage="build", feedback=feedback, verify_failures=failures)
+                        self.save_state(state)
+                        continue
+
+                    state["verify_failures"] = 0
+                    state["candidate"] = candidate
+                    self.save_ref(f"p{phase}-candidate-{state['reviews'] + 1}", candidate)
+
+                    role = "advisor_reviewer" if escalated else "reviewer"
+                    diff_stat = self.git("diff", "--stat", state["previous_tree"], candidate, check=False)
+                    warnings = self.gate_warnings(state, candidate)
+                    gate_block = ""
+                    if warnings:
+                        gate_block = (
+                            "GATE INTEGRITY WARNINGS (inspect these changes; an unjustified weakening or "
+                            "deletion of earlier tests or acceptance criteria is a blocking regression, "
+                            "also on Round 2+):\n" + "\n".join(f"- {w}" for w in warnings) + "\n"
+                        )
+                    is_rereview = bool(state.get("r1_findings"))
+                    if is_rereview:
+                        review_prompt = (
+                            f"Re-review Phase {phase} candidate tree {candidate} (Round {state['reviews'] + 1}).\n"
+                            f"{DELTA_REVIEW_RULE}\n"
+                            f"Frozen Round-1 findings to verify:\n{state['r1_findings']}\n"
+                            f"{gate_block}"
+                            f"Diff stat vs previous_tree:\n{diff_stat}\n"
+                            f"Isolated verifier output:\n{verify_out[-1000:]}"
+                        )
+                    else:
+                        review_prompt = (
+                            f"Review Phase {phase} candidate tree {candidate} (Round 1).\n{SCOPE_CRITERIA}\n"
+                            f"For every blocking item in `findings`, cite the matching Phase {phase} checklist item in `blocked_criteria`.\n"
+                            f"{gate_block}"
+                            f"Diff stat vs previous_tree:\n{diff_stat}\n"
+                            f"Isolated verifier output:\n{verify_out[-1000:]}\nTASKS:\n{tasks}"
+                        )
+                    raw = self.invoke_role(state, role, review_prompt, schema=REVIEW_SCHEMA)
+                    decision = self.parse_json_decision(raw, ("approve", "changes_requested"))
+                    state["reviews"] = int(state.get("reviews", 0)) + 1
+                    receipt = {
+                        "phase": phase,
+                        "round": state["reviews"],
+                        "role": role,
+                        "decision": decision["decision"],
+                        "candidate": candidate,
+                        "findings": decision["findings"],
+                        "blocked_criteria": decision.get("blocked_criteria", []),
+                        "backlog": decision.get("backlog", []),
+                        "gate_warnings": warnings,
+                    }
+                    atomic_write(
+                        self.state_dir / f"p{phase}-r{state['reviews']}-{candidate[:12]}.json",
+                        json.dumps(receipt, indent=2, ensure_ascii=False) + "\n",
+                    )
+
+                    if decision["decision"] == "approve":
+                        if decision.get("blocked_criteria"):
+                            raise Paused(
+                                "Invalid decision receipt: decision='approve' contradicts non-empty blocked_criteria "
+                                f"{decision.get('blocked_criteria')!r}. Raw receipt preserved; phase not advanced."
+                            )
+                        if self.is_last_phase(phase) and self.gate_enabled("final"):
+                            state.update(
+                                stage="final_review",
+                                final_candidate=candidate,
+                                final_from_role=role,
+                                last_verify_out=verify_out[-1500:],
+                            )
+                            self.save_state(state)
+                            continue
+                        self.promote_state(state, candidate, policy=f"{role}-approved")
+                        continue
+
+                    if state["reviews"] == 1 and not state.get("r1_findings"):
+                        state["r1_findings"] = decision["findings"]
+                    state["history"].append(receipt)
+                    max_rounds = self.budget("max_review_rounds", "AUTO_DEV_MAX_REVIEW_ROUNDS")
+                    next_stage = "handoff" if (escalated or state["reviews"] >= max_rounds) else "build"
+                    state.update(stage=next_stage, feedback=decision["findings"])
+                    self.save_state(state)
+                    continue
+
+            print("All configured phases completed. Review diff and run real-environment acceptance before release.")
+
+    def plan_phase(self, state: dict, spec: str, tasks: str):
+        """Investigate, draft and (optionally) advisor-gate the plan for the current phase.
+
+        Each step is saved as soon as it finishes, so a pause in the middle
+        resumes from the next step instead of paying for the earlier ones again.
+        """
+        phase = state["phase"]
+        if "context" not in state:
+            investigate_prompt = (
+                f"Investigate the repository for Phase {phase}. Do NOT write code, do NOT modify files and "
+                "do NOT write an implementation plan. Report concise notes only: the files and modules "
+                "that are relevant, existing interfaces and conventions to follow, how the tests are "
+                "organised and run, and constraints or risks stated in the SPEC for this phase.\n"
+                f"SPEC:\n{spec}\nTASKS:\n{tasks}"
+            )
+            state["context"] = self.invoke_role(state, "coordinator", investigate_prompt)
+            self.save_state(state)
+        if "plan_draft" not in state:
+            plan_prompt = (
+                f"Write the implementation plan for Phase {phase} only. Do NOT write code or modify files. "
+                f"Cover every Phase {phase} checklist item and nothing beyond it: the changes per file, "
+                "the tests to add, and how each acceptance criterion will be shown to pass.\n"
+                f"Investigation notes:\n{state['context']}\nSPEC:\n{spec}\nTASKS:\n{tasks}"
+            )
+            state["plan_draft"] = self.invoke_role(state, "planner", plan_prompt)
+            self.save_state(state)
+        brief = state["plan_draft"]
+        if self.gate_enabled("plan"):
+            gate_prompt = (
+                f"Gate the implementation plan for Phase {phase} before it closes. You are the advisor: "
+                "do NOT write code. Approve if the plan covers every Phase checklist item and SPEC "
+                "acceptance criterion for this phase without expanding scope. Otherwise return `revise` "
+                "with concrete `amendments`; each amendment must fix a missing or wrong step tied to an "
+                "explicit criterion or a clear correctness risk. Do not add scope or polish.\n"
+                f"Plan:\n{brief}\nInvestigation notes:\n{state['context']}\nSPEC:\n{spec}\nTASKS:\n{tasks}"
+            )
+            raw = self.invoke_role(state, "advisor_plan", gate_prompt, schema=PLAN_SCHEMA)
+            decision = self.parse_json_decision(raw, ("approve", "revise"))
+            amendments = [a for a in decision.get("amendments", []) if isinstance(a, str) and a.strip()]
+            if decision["decision"] == "revise" and not amendments:
+                amendments = [decision["findings"]]
+            atomic_write(
+                self.state_dir / f"p{phase}-plan-advisor.json",
+                json.dumps(decision, indent=2, ensure_ascii=False) + "\n",
+            )
+            if amendments:
+                brief += "\n\nADVISOR AMENDMENTS (binding; they override the plan above where they differ):\n"
+                brief += "\n".join(f"- {a}" for a in amendments)
+            state["history"].append(
+                {
+                    "phase": phase,
+                    "decision": f"plan-{decision['decision']}",
+                    "policy": "advisor-plan-gate",
+                    "amendments": amendments,
+                    "timestamp": int(time.time()),
+                }
+            )
+        state["brief"] = brief
+        state.pop("plan_draft", None)
+        self.save_state(state)
+
+    def final_review(self, state: dict, spec: str, tasks: str):
+        """The advisor's last moment: one review of the whole work before the run completes."""
+        phase = state["phase"]
+        candidate = state["final_candidate"]
+        if self.snapshot_tree() != candidate:
+            from_role = state.get("final_from_role")
+            for k in ("final_candidate", "final_from_role", "last_verify_out"):
+                state.pop(k, None)
+            state.update(
+                stage="advisor_verify" if from_role == "advisor_reviewer" else "verify",
+                feedback="The working tree changed after the review; re-verify and re-review before the final review.",
+            )
+            self.save_state(state)
+            print("Working tree changed since the final candidate was reviewed; re-verifying before the final review.", flush=True)
+            return
+        diff_stat = self.git("diff", "--stat", state["base"], candidate, check=False)
+        approvals = "\n".join(
+            f"- Phase {h['phase']}: {h['policy']}" for h in state["history"] if h.get("decision") == "approve"
+        )
+        prompt = (
+            f"Final review of the whole work before the run completes (all phases, candidate tree {candidate}). "
+            "You are the advisor: do NOT write code. Approve unless the work as a whole violates an explicit "
+            "acceptance criterion in SPEC.md or TASKS.md, with a concrete reproducible failure and direct "
+            "evidence in the candidate tree, or earlier phases were regressed or their tests weakened. "
+            "Put everything else in `backlog`. For every blocking item, cite the criterion in `blocked_criteria`.\n"
+            f"Earlier phase approvals:\n{approvals or '- none'}\n"
+            f"Diff stat vs the starting commit:\n{diff_stat}\n"
+            f"Isolated verifier output (all phases):\n{state.get('last_verify_out', '')}\n"
+            f"SPEC:\n{spec}\nTASKS:\n{tasks}"
+        )
+        raw = self.invoke_role(state, "advisor_final", prompt, schema=REVIEW_SCHEMA)
+        decision = self.parse_json_decision(raw, ("approve", "changes_requested"))
+        receipt = {
+            "phase": phase,
+            "role": "advisor_final",
+            "decision": decision["decision"],
+            "candidate": candidate,
+            "findings": decision["findings"],
+            "blocked_criteria": decision.get("blocked_criteria", []),
+            "backlog": decision.get("backlog", []),
+        }
+        atomic_write(
+            self.state_dir / f"final-review-a{int(state.get('advisor_attempt', 0))}-{candidate[:12]}.json",
+            json.dumps(receipt, indent=2, ensure_ascii=False) + "\n",
+        )
+        if decision["decision"] == "approve":
+            if decision.get("blocked_criteria"):
+                raise Paused(
+                    "Invalid decision receipt: final review decision='approve' contradicts non-empty "
+                    f"blocked_criteria {decision.get('blocked_criteria')!r}. Raw receipt preserved; not completed."
+                )
+            from_role = state.get("final_from_role", "reviewer")
+            suffix = "" if from_role == "auto-accept-on-green-cap" else "-approved"
+            self.promote_state(state, candidate, policy=f"{from_role}{suffix}+advisor-final")
+            return
+        state["history"].append(receipt)
+        state["final_rejection"] = decision["findings"]
+        max_adv = self.budget("max_advisor_attempts", "AUTO_DEV_MAX_ADVISOR_ATTEMPTS")
+        if int(state.get("advisor_attempt", 0)) >= max_adv:
+            state.update(stage="handoff", feedback=decision["findings"], r1_findings=decision["findings"])
+            self.save_state(state)
+            raise Paused(
+                f"Final advisor review requested changes, but the advisor attempts for Phase {phase} are used up "
+                f"({max_adv}). Findings: {decision['findings']} | Raise AUTO_DEV_MAX_ADVISOR_ATTEMPTS and resume, "
+                "or accept the work with `promote --manual`."
+            )
+        # The final findings become the frozen list the advisor reviewer checks after the repair.
+        state["advisor_attempt"] = int(state.get("advisor_attempt", 0)) + 1
+        state.update(stage="advisor_build", feedback=decision["findings"], r1_findings=decision["findings"])
+        self.save_state(state)
+        print(f"Final advisor review requested changes; starting advisor repair {state['advisor_attempt']}.", flush=True)
+
+    def status(self):
+        state = self.load_state()
+        if not state:
+            info = {"initialized": False, "state_dir": str(self.state_dir), "harness_version": VERSION}
+            moved = self.find_moved_state()
+            if moved:
+                info["state_for_this_repo_elsewhere"] = str(moved[0])
+            print(json.dumps(info, indent=2))
+            return
+        summary = {
+            k: state.get(k)
+            for k in (
+                "project",
+                "branch",
+                "phase",
+                "stage",
+                "reviews",
+                "build_sessions",
+                "advisor_attempt",
+                "phase_cli_calls",
+                "last_green_tree",
+                "candidate",
+                "harness_baseline",
+            )
+        }
+        summary["state_dir"] = str(self.state_dir)
+        summary["harness_version"] = VERSION
+        problem = self.state_problem(state)
+        if problem:
+            summary["state_problem"] = f"State does not belong to this repository: {problem}"
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+
+    def require_state(self) -> dict:
+        state = self.load_state()
+        if not state:
+            raise OrchestratorError("No active state.json for this repository.")
+        self.require_usable_state(state)
+        return state
+
+    def manual_promote(self, reason: str):
+        with self.locked():
+            state = self.require_state()
+            if state["stage"] == "completed":
+                raise OrchestratorError("All configured phases are already completed; nothing to promote.")
+            self.ensure_baseline(state)
+            phase = state["phase"]
+            candidate = self.snapshot_tree()
+            ok, out = self.verify_isolated(state, candidate, phase, mode="all-suites")
+            if ok:
+                if self.auto_check_tasks(phase):
+                    candidate = self.snapshot_tree()
+                ok, out = self.verify_isolated(state, candidate, phase, mode="checklist")
+            if not ok:
+                raise OrchestratorError(f"Cannot manually promote: Phase {phase} checklist failed:\n{out}")
+            for warning in self.gate_warnings(state, candidate):
+                print(f"Gate integrity warning (accepted by manual promotion): {warning}", flush=True)
+            self.promote_state(state, candidate, policy=f"owner-manual-accept:{reason}")
+            print(f"Manually promoted Phase {phase} -> stage={state['stage']} phase={state['phase']}")
+
+    def audit(self, state: dict, action: str, reason: str, **extra):
+        state.setdefault("history", []).append(
+            {
+                "phase": state.get("phase"),
+                "decision": action,
+                "policy": f"owner-{action}:{reason}",
+                "timestamp": int(time.time()),
+                **extra,
+            }
+        )
+
+    def recover(self, action: str, reason: str):
+        """Leave a stage the run loop refuses to continue from, without hand-editing state.json."""
+        with self.locked():
+            state = self.require_state()
+            stage = state["stage"]
+            if stage == "advisor_build_in_flight":
+                new_stage = "advisor_build" if action == "retry" else "advisor_verify"
+            elif stage == "advisor_stopped" and action == "retry":
+                new_stage = "handoff"
+            elif stage == "advisor_stopped":
+                raise OrchestratorError(
+                    "Stage 'advisor_stopped' has no repair to verify; use `recover --retry` "
+                    "or `promote --manual`."
+                )
+            else:
+                raise OrchestratorError(f"Nothing to recover: stage is {stage!r}; use `resume`.")
+            self.audit(state, "recover", reason or action, from_stage=stage, to_stage=new_stage)
+            state["stage"] = new_stage
+            self.save_state(state)
+            print(f"Recovered Phase {state['phase']}: {stage} -> {new_stage}. Continue with `resume`.")
+
+    def pin(self, reason: str):
+        """Accept the current harness.json/.auto_dev/.codex as the new protected baseline."""
+        with self.locked():
+            state = self.require_state()
+            tree = self.snapshot_tree()
+            old = state.get("harness_baseline")
+            changes = self.tree_changes(old, tree, PROTECTED_PATHS) if old else []
+            state["harness_baseline"] = tree
+            self.save_ref("harness-baseline", tree)
+            self.audit(state, "pin", reason, previous_baseline=old, baseline=tree, changes=changes)
+            self.save_state(state)
+            print(f"Pinned harness baseline {tree[:12]} ({len(changes)} protected file change(s) accepted).")
+
+    def reset(self, yes: bool):
+        """Archive this path's state (never deleted) so the next run starts from the first phase."""
+        with self.locked():
+            entries = [p for p in self.state_dir.iterdir() if p.name not in ("run.lock", "archive")]
+            if not entries:
+                print("Nothing to reset: no state for this repository path.")
+                return
+            if not yes:
+                raise OrchestratorError(
+                    f"reset would archive {len(entries)} item(s) from {self.state_dir} and restart "
+                    "from the first phase. Re-run with `reset --yes` to confirm."
+                )
+            dest = self.state_dir / "archive" / f"{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:6]}"
+            dest.mkdir(parents=True, mode=0o700)
+            for entry in entries:
+                shutil.move(str(entry), str(dest / entry.name))
+            print(f"Archived previous state to {dest}. The next `run` starts from the first phase.")
+
+    def adopt(self, source: Path):
+        """Take over state recorded under another path key (the repository was moved or renamed)."""
+        source = source.resolve()
+        if source == self.state_dir.resolve() or not (source / "state.json").is_file():
+            raise OrchestratorError(f"{source} is not another harness state directory.")
+        with self.locked():
+            if self.state_path.exists():
+                raise OrchestratorError(
+                    "This path already has state; archive it with `reset --yes` before adopting another."
+                )
+            state = json.loads((source / "state.json").read_text(encoding="utf-8"))
+            problem = self.state_problem(state)
+            if problem:
+                raise OrchestratorError(f"Cannot adopt {source}: {problem}.")
+            entries = [p for p in source.iterdir() if p.name != "run.lock"]
+            clashes = [p.name for p in entries if (self.state_dir / p.name).exists()]
+            if clashes:
+                raise OrchestratorError(f"Cannot adopt: {self.state_dir} already contains {clashes}.")
+            with (source / "run.lock").open("w") as other_lock:
+                try:
+                    fcntl.flock(other_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as err:
+                    raise Paused(f"An orchestrator is still running against {source}.") from err
+                for entry in entries:
+                    shutil.move(str(entry), str(self.state_dir / entry.name))
+            state = self.load_state()
+            self.audit(state, "adopt", f"from {state.get('repo_path', source)}", source_state_dir=str(source))
+            state["repo_path"] = str(self.repo)
+            self.save_state(state)
+            self.save_ref("state-previous-tree", state["previous_tree"])
+            print(f"Adopted state from {source}: Phase {state['phase']}, stage {state['stage']}.")
+
+
+def _raise_interrupt(signum, _frame):
+    raise KeyboardInterrupt(f"signal {signum}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=f"Generic Codex CLI AutoDev Harness v{VERSION}")
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("status")
+    for name in ("run", "resume"):
+        p_run = sub.add_parser(name)
+        p_run.add_argument("--fresh", action="store_true",
+                           help="Start from the first phase even if state for this repository exists under another path")
+    p_prom = sub.add_parser("promote")
+    p_prom.add_argument("--manual", required=True, help="Audit reason for owner conditional promotion")
+    p_rec = sub.add_parser("recover", help="Leave the advisor_build_in_flight / advisor_stopped stage")
+    rec_mode = p_rec.add_mutually_exclusive_group(required=True)
+    rec_mode.add_argument("--retry", action="store_true", help="Replay the advisor repair (or request a new triage)")
+    rec_mode.add_argument("--verify", action="store_true", help="Treat the working tree as the finished repair")
+    p_rec.add_argument("--reason", default="", help="Audit note")
+    p_pin = sub.add_parser("pin", help="Accept current harness.json/.auto_dev/.codex as the protected baseline")
+    p_pin.add_argument("reason", help="Audit reason")
+    p_reset = sub.add_parser("reset", help="Archive this path's state and start over")
+    p_reset.add_argument("--yes", action="store_true")
+    p_adopt = sub.add_parser("adopt", help="Take over state recorded under another path (repository moved)")
+    p_adopt.add_argument("state_dir")
+    args = parser.parse_args()
+
+    # Children run in their own process group, so make sure a terminated or
+    # hung-up orchestrator still unwinds and kills them.
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, _raise_interrupt)
+
+    try:
+        harness = Harness(Path.cwd())
+        if args.command == "status":
+            harness.status()
+        elif args.command in ("run", "resume"):
+            harness.run_loop(fresh=args.fresh)
+        elif args.command == "promote":
+            harness.manual_promote(args.manual)
+        elif args.command == "recover":
+            harness.recover("retry" if args.retry else "verify", args.reason)
+        elif args.command == "pin":
+            harness.pin(args.reason)
+        elif args.command == "reset":
+            harness.reset(args.yes)
+        elif args.command == "adopt":
+            harness.adopt(Path(args.state_dir))
+    except Paused as pause:
+        print(f"Paused: {pause}", flush=True)
+        return 2
+    except OrchestratorError as err:
+        print(f"Error: {err}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("Interrupted: child processes were terminated. Check `status` before resuming.", file=sys.stderr)
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

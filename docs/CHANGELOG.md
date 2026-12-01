@@ -1,0 +1,41 @@
+# 變更紀錄
+
+各版本的完整改動報告與審查紀錄見 [`CHANGES-v1.3.md`](CHANGES-v1.3.md)、[`CHANGES-v1.2.3.md`](CHANGES-v1.2.3.md)。
+
+## v1.3
+
+1. **角色重新分工**：`coordinator` 改做調查（不再寫計畫）；新增 `planner` 角色寫計畫，預設與 builder 同模型。
+2. **advisor 三個時刻**：新增 `advisor_plan`（計畫定案前把關，修正條款對 Builder 有約束力）與 `advisor_final`（最後一期審查通過後的整體終審，退修走顧問修補流程）；`advisor_triage` 另由新預算 `max_verify_failures`（預設 2）在隔離驗證連續失敗時觸發。
+3. **reviewer 預設改為 `gpt-6.2-sol` high**，比 builder 多一級推理強度。
+4. 除了 builder 以外的所有角色一律唯讀 sandbox。
+5. 新設定 `advisor_gates` 可個別關閉兩道新把關；舊設定缺少的新角色會沿用既有角色。
+6. 自檢由 35 項增為 43 項。
+
+v1.3 發布前的後續修正（獨立審查與 UTM VM 實測）：
+
+- 綠燈達上限自動升階在最後一期也必須通過終審；終審暫停後工作樹被改動會重新驗證；終審意見在各種續跑路徑都會交給 advisor reviewer；新角色設定在啟動時驗證。
+- Codex CLI 輸出處理恢復 v1.2.2 行為：結果檔不存在時只讀 stdout，`cli.log` 為 stdout、`--- STDERR ---`、stderr 格式；另有即時的 `cli.stdout.log`、`cli.stderr.log`。
+- 所有 `--output-schema` 改為結構化輸出的嚴格模式（每個欄位都列為必填）；真實 Codex CLI v0.172.0 會拒絕不符合的 schema。
+- 範例專案的 `max_phase_cli_calls` 改為 14。
+- 自檢增為 52 項。
+
+## v1.2.3
+
+1. **閘門完整性**：受保護檔案釘選與 `pin`；前期測試、規格書、`TASKS.md` 文字改動的警示；Builder 提示詞明示禁止修改；`verify.py` 改為啟動完整性檢查通過後才載入。
+2. **`TASKS.md` 解析統一**：自動勾選與 `--checklist` 共用同一個解析器，修正巢狀項目造成的空轉，以及非 Phase 區段被誤勾。
+3. **state 與 repo 綁定**：載入時驗證 state 的 base commit 與 tree 存在於此 repo；新增 `reset`、`adopt`、`run --fresh`。
+4. **顧問修補可復原**：CLI 失敗或逾時不再卡在 `advisor_build_in_flight`；新增 `recover`；分診 CLI 失敗不消耗顧問次數。
+5. **逾時**：CLI 逾時改為 `Paused` 並保留 `cli.log`；預算鍵各有預設值（不再共用 `5`）；測試與 Stop Hook 驗證有 `test_timeout_seconds` 上限。
+6. **Python 3.9 相容**：所有模組加入 `from __future__ import annotations`。
+
+另外：`promote --manual` 改為取得獨佔鎖；移除 build 階段多餘的一次累積測試；新增 `.gitignore`。
+
+外部審閱第 1 輪修正：
+
+7. **Stop Hook 只作用於 Builder**：`AUTO_DEV_*` 變數只傳給 Builder 會話，唯讀角色不會再被「修好測試」阻擋；擁有人 shell 裡殘留的 `AUTO_DEV_*` 也不會傳給 Codex CLI。
+8. **隔離驗證改用 `checkout-index`**：`git archive` 會套用候選樹 `.gitattributes` 的 `export-ignore`，Builder 可藉此把失敗的測試藏起來；改為完整寫出樹中每個檔案。
+9. **同模板的第二個 clone 不再被誤判為搬移**：原路徑的 checkout 仍存在時，不提示 `adopt`。
+10. **`TASKS.md` 與規格書每一步重讀**：後續 Phase 的提示詞會看到前期已勾選的內容。
+
+自檢由 10 項增為 35 項。
+
