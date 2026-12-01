@@ -2,6 +2,7 @@
 # projects created from it with `git archive` (see README, quick start).
 # .auto_dev/LICENSE is still exported: the MIT notice must travel with the code.
 /README.md export-ignore
+/README.en.md export-ignore
 /LICENSE export-ignore
 /.gitattributes export-ignore
 /docs/HARNESS_GUIDE.md export-ignore

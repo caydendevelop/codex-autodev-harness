@@ -48,7 +48,7 @@ git clone https://github.com/caydendevelop/codex-autodev-harness ~/tmp/harness-s
 cd ~/tmp/harness-selftest && python3 -m unittest discover -s .auto_dev/tests
 ```
 
-**預期**：最後一行 `OK`，共 52 項（約 1–2 分鐘）。若失敗，先停在這裡，把輸出記下來。
+**預期**：最後一行 `OK`（不帶 `skipped`），共 52 項（約 1–2 分鐘）。若失敗，先停在這裡，把輸出記下來。
 
 ---
 

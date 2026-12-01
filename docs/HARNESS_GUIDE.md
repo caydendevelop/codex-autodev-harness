@@ -75,11 +75,12 @@ bash -n .auto_dev/verify.sh
 python3 -m unittest discover -s .auto_dev/tests -v
 ```
 
-預期 **43 項回歸測試全部 `ok`**，約需 1 分鐘（其中幾項刻意等待逾時）。涵蓋範圍：
+預期 **52 項回歸測試全部 `ok`**，最後一行是 `OK`，約需 1–2 分鐘（其中幾項刻意等待逾時）。涵蓋範圍：
 
 * 沿用的 10 項：兩期升階、紅燈熔斷、CLI 呼叫上限、Stop Hook 有限預算、`promote --manual`、`r2+` Delta-Only、自動勾選、綠燈達上限升階與預設暫停、自相矛盾的 `approve` 拒絕。
 * v1.2.3 新增的 25 項：Builder 改動受保護檔案、`pin`、前期測試警示、在工作區外執行可信副本、`TASKS.md` 解析規則、同路徑殘留 state、repo 搬移與 `adopt`、`recover`、CLI／測試／Stop Hook 逾時、預算預設值、Python 3.9 相容性、Stop Hook 只作用於 Builder、`export-ignore` 無法藏測試、同模板 clone 不誤判搬移、後續 Phase 看到已勾選的 `TASKS.md` 等。
 * v1.3 新增的 8 項：各角色的模型與 sandbox、計畫把關的修正條款會傳給 Builder、關閉把關、舊設定沿用既有角色、規劃步驟暫停後不重複付費、連續驗證失敗升級給 advisor、終審退修走顧問修補、終審退修但顧問次數用完時暫停。
+* v1.3 發布前補強的 9 項：綠燈達上限自動升階也要通過終審、終審意見在續跑後仍交給 advisor reviewer、終審暫停後工作樹被改會重新驗證、新角色設定在啟動時驗證、v1.2.3 設定與 state 可直接續跑、CLI 結果檔缺少時只讀 stdout、所有輸出 schema 符合嚴格模式等。
 
 ## 3. 第二步：用 Sample Project 做端對端實戰測試
 

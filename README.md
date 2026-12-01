@@ -1,5 +1,7 @@
 # Codex AutoDev Harness
 
+繁體中文 | [English](README.en.md)
+
 用官方 **Codex CLI** 全自動開發軟體的外層 harness：你寫好規格（`docs/SPEC.md`）和分期任務清單（`TASKS.md`），它就一期一期地規劃、實作、測試、審查並升階，直到全部完成。harness 與語言無關，Python、Go、TypeScript、Swift、Rust 都能用，只要每期能用一行指令跑測試。
 
 **設計重點：便宜的模型做大部分工作，最強的模型只做決策。**

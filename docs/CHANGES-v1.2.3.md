@@ -10,7 +10,7 @@
 
 | 項目 | 內容 |
 | --- | --- |
-| Repo | `caydendevelop/codex-cli-harness`（私有） |
+| Repo | 私人開發 repo（見開頭說明） |
 | 基準 | `master` @ `04b76a0`：v1.2.2 zip 原封不動 |
 | 改動 | 分支 `fix/v1.2.3-high-severity`：`cfccb82`（程式修正與測試）、`fc2b574`（使用指南） |
 | 規模 | 8 個檔案，+1672 / −138 行 |

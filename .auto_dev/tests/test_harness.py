@@ -169,6 +169,73 @@ def _git(repo: Path, *args: str) -> str:
     return subprocess.run(["git", *args], cwd=str(repo), check=True, capture_output=True, text=True).stdout
 
 
+# The v1.2.3 template harness.json, kept verbatim to test that a v1.2.3 config and state still resume under v1.3.
+V123_HARNESS_JSON = """\
+{
+  "project_name": "my-project",
+  "branch": "feat/auto-dev",
+  "spec_file": "docs/SPEC.md",
+  "tasks_file": "TASKS.md",
+  "auth": {
+    "forced_login_method": "chatgpt",
+    "strip_env": [
+      "OPENAI_API_KEY",
+      "CODEX_API_KEY"
+    ]
+  },
+  "models": {
+    "coordinator": {
+      "model": "gpt-6-luna",
+      "effort": "low"
+    },
+    "builder": {
+      "model": "gpt-6.2-sol",
+      "effort": "medium"
+    },
+    "reviewer": {
+      "model": "gpt-6.2-sol",
+      "effort": "medium"
+    },
+    "advisor_triage": {
+      "model": "gpt-6.2-astra",
+      "effort": "high"
+    },
+    "advisor_reviewer": {
+      "model": "gpt-6.2-astra",
+      "effort": "medium"
+    }
+  },
+  "budgets": {
+    "max_review_rounds": 2,
+    "max_advisor_attempts": 5,
+    "max_phase_cli_calls": 20,
+    "max_hook_blocks": 3,
+    "cli_timeout_seconds": 1800,
+    "test_timeout_seconds": 900,
+    "auto_accept_on_green_cap": false
+  },
+  "phases": [
+    {
+      "id": 1,
+      "name": "Phase 1 — Core Foundation",
+      "test_cmd": "python3 -m unittest discover -s tests/phase_01 -v",
+      "test_paths": [
+        "tests/phase_01"
+      ]
+    },
+    {
+      "id": 2,
+      "name": "Phase 2 — Feature Integration",
+      "test_cmd": "python3 -m unittest discover -s tests/phase_02 -v",
+      "test_paths": [
+        "tests/phase_02"
+      ]
+    }
+  ]
+}
+"""
+
+
 RED_TEST = "import unittest\nclass Fail(unittest.TestCase):\n    def test_fail(self): self.fail('red')\n"
 
 
@@ -1268,13 +1335,8 @@ class HarnessRegressionTests(unittest.TestCase):
             self.assertFalse((state_root / "calls.jsonl").exists())
 
     def test_v123_state_mid_phase_resumes_without_replanning(self):
-        old = subprocess.run(["git", "-C", str(TEMPLATE_ROOT), "show", "ec828fe:harness.json"],
-                             capture_output=True, text=True)
-        if old.returncode != 0:
-            self.skipTest("v1.2.3 harness.json (commit ec828fe) is not available in this checkout")
-
         def v123_config(repo):
-            (repo / "harness.json").write_text(old.stdout, encoding="utf-8")
+            (repo / "harness.json").write_text(V123_HARNESS_JSON, encoding="utf-8")
 
         with tempfile.TemporaryDirectory() as td:
             repo, fake_codex, state_root = _make_repo(Path(td), prepare=v123_config)
