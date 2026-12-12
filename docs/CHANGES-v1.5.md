@@ -21,7 +21,7 @@ python3 -I .auto_dev/orchestrator.py status
 | 一般調查、整理資料和測試線索 | Luna low | 圖表或文件中的說法仍要回到程式碼核對。調查回覆只接受 `ready`、`escalate` 或 `high_risk` 及簡短說明。 |
 | 整理長錯誤紀錄 | Luna low | 一般驗證失敗且輸出超過 4,000 字元時，按需摘要節錄，每期最多一次。摘要不能改變驗收判定。 |
 | 查閱公開文件 | Luna medium | 預設關閉，須設定公開問題及允許的網域。 |
-| 一般 Markdown 編輯 | Luna medium | 明示 `task_type=docs` 及逐檔 `doc_paths`。全部修補均在隔離工作樹進行。 |
+| 一般 Markdown 編輯 | 首輪 Sol medium，首次退修 Sol high | 明示 `task_type=docs` 及逐檔 `doc_paths`。首輪與修補均在隔離工作樹進行。 |
 | 分析相依關係、寫計畫、功能與單元測試 | Sol medium | `dependencies` 從 Sol 開始，一般工作先用 Luna 調查。 |
 | 修錯、首次退修與獨立程式碼審查 | Sol high | 修錯分片可獨立提高推理級別。一般審查用新的唯讀程序。 |
 | 跨模組架構、複雜業務和資料一致性 | Astra high | 可設定 `architecture`、`business_logic`、`data_integrity`，也會檢查任務中的風險訊號。 |
@@ -29,6 +29,8 @@ python3 -I .auto_dev/orchestrator.py status
 | 計畫把關、修補分診、修補複審、最後終審 | Astra | 複審用 medium，其餘用 high。所有顧問程序均唯讀。 |
 
 Luna 判斷證據不足時，由 Sol 接手。Sol 再要求深入調查會交給 Astra。若已經由 Astra 調查，仍無法釐清就暫停並保留筆記。升級會在下次呼叫前存檔，通過一期後重新分類。模型名稱取自 `harness.json` 的角色設定，分配不保證帳戶能使用該模型或推理級別。
+
+**Builder 限用 Sol 或 Astra**。文件、程式碼、測試、並行分片和重試都遵守同一限制。動態派工會檢查可供 Builder 取用的 `models.builder`、`models.advisor_plan`、`models.advisor_triage`。舊版固定模式只檢查 `models.builder`。若指定 Luna、Terra 或未知模型家族，`routes` 和執行前檢查都會報錯，不會隱性替換或降級。Luna 的唯讀工作、隔離及預算規則不變。
 
 ## 風險和權限
 

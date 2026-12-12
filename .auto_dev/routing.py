@@ -185,8 +185,8 @@ def choose(h, state, role, job_id=None):
     if state.get("feedback") or state.get("verify_failures") or state.get("reviews"):
         return use("builder", "high", "repair after feedback")
     phase = h.phases[h.phase_ids.index(state["phase"])]
-    if kind == "docs" and tier == "luna" and phase.get("doc_paths"):
-        return use("coordinator", "medium", "isolated Markdown edit")
+    if kind == "docs" and phase.get("doc_paths"):
+        return use("builder", "medium", "isolated Markdown edit")
     for job in phase.get("builders", []):
         if job["id"] == job_id and detect(job["task"]) == "bugfix":
             return use("builder", "high", "partition bugfix")

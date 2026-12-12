@@ -5,7 +5,8 @@
 ## v1.5.0-dev（預發版）
 
 - 新範本開啟 `routing`，可用 `python3 -I .auto_dev/orchestrator.py routes` 離線預覽。未設定或停用時沿用固定角色模型。
-- 調查可由 Luna 升至 Sol、Astra。文件工作可由 Luna 修改指定 Markdown 檔案。高風險工作由 Astra 規劃及實作，反覆失敗時亦由 Astra 接手修補。只有 `builder` 角色有工作區寫入權限。
+- 只有 `builder` 角色可寫入工作區，限用 Sol 或 Astra，涵蓋文件、分片、重試和固定模式。`routes` 和執行前檢查會拒絕 Luna、Terra 或未知家族，不會自動換模型。
+- Luna 保留唯讀調查與摘要。新範本的低風險文件首輪由 Sol medium 編輯，首次退修用 Sol high。高風險實作與反覆失敗的修補由 Astra xhigh 接手。
 - 各期可用 `web_research` 授權 Luna 針對公開問題查閱指定官方網域。預設不啟用。真實 CLI 驗收步驟見 [VM 指南](HARNESS_VM_TEST_GUIDE.md)。
 
 ## v1.4.0-dev（預發版）

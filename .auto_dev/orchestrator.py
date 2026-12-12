@@ -32,6 +32,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import signal
@@ -96,6 +97,16 @@ class OrchestratorError(Exception):
     pass
 
 
+def require_builder_model(model, source):
+    """Fail closed for unrecognized model IDs, even in fixed or resumed runs."""
+    if not isinstance(model, str) or not re.fullmatch(
+            r"(?:gpt-[0-9]+(?:\.[0-9]+)?-)?(?:sol|astra)", model, re.IGNORECASE | re.ASCII):
+        raise OrchestratorError(
+            f"{source} cannot be used as Builder. Choose a Sol or Astra model "
+            "(for example gpt-6.2-sol or gpt-6.3-astra). Luna and Terra are read-only."
+        )
+
+
 SCOPE_CRITERIA = (
     "Request changes only when all three conditions hold: "
     "(1) violates an explicit acceptance criterion in the current Phase of TASKS.md or SPEC.md, "
@@ -113,6 +124,7 @@ PROTECTED_PATHS = (".auto_dev", ".codex", "harness.json")
 
 BUILDER_GATE_RULE = (
     "Keep harness.json, .auto_dev/ and .codex/ unchanged. Preserve earlier tests. "
+    "Only Sol or Astra may edit the workspace. Keep Luna and Terra read-only. "
     "Do not access credentials, delete user data, incur charges, commit, push or publish. "
     "Report any irreversible step for owner approval. Follow the owner's current task over skill suggestions."
 )
@@ -559,6 +571,18 @@ class Harness:
 
     # --------------------------------------------------------------- routing
 
+    def validate_builder_sources(self):
+        # Dynamic builds can borrow the plan or triage model, including via role fallbacks.
+        sources = ("builder", "advisor_triage", "advisor_plan") if self.dynamic else ("builder",)
+        for source in sources:
+            require_builder_model(self.role_config(source)["model"], f"models.{source}.model")
+
+    def dispatch_config(self, state, role, job_id=None):
+        info = routing.choose(self, state, role, job_id) if self.dynamic else self.role_config(role)
+        if role == "builder":
+            require_builder_model(info["model"], f"Resolved builder {job_id or role}")
+        return info
+
     def validate_routes(self):
         # These sibling modules may only load after checking the protected baseline.
         try:
@@ -592,6 +616,7 @@ class Harness:
 
     def routes(self):
         """Report the first dispatch per role. No CLI, promotion, usage or state writes."""
+        self.validate_builder_sources()
         state = self.load_state()
         if state:
             self.require_usable_state(state, keep_tree=False)
@@ -613,12 +638,9 @@ class Harness:
                 roles.insert(roles.index("builder"), "advisor_plan")
             if self.is_last_phase(pid) and self.gate_enabled("final"):
                 roles.append("advisor_final")
-            preview["roles"] = {
-                role: routing.choose(self, preview, role) if self.dynamic else self.role_config(role)
-                for role in roles
-            }
+            preview["roles"] = {role: self.dispatch_config(preview, role) for role in roles}
             if self.dynamic and "builders" in phase:
-                preview["builders"] = {job["id"]: routing.choose(self, preview, "builder", job["id"])
+                preview["builders"] = {job["id"]: self.dispatch_config(preview, "builder", job["id"])
                                        for job in phase["builders"]}
             rows.append(preview)
         print(json.dumps({"dynamic": self.dynamic, "phases": rows}, indent=2, ensure_ascii=False))
@@ -741,10 +763,11 @@ class Harness:
         """Reserve a whole batch once. Only the locked parent mutates state."""
         self.assert_checkout(state)
         self.check_cli_budget(state, len(jobs))
+        # Check every resolved model before charging or launching any partition.
+        configs = [self.dispatch_config(state, role, job["id"]) for job in jobs]
         batch = []
-        for job in jobs:
+        for job, info in zip(jobs, configs):
             call_id = job.get("call_id") or uuid.uuid4().hex[:16]
-            info = routing.choose(self, state, role, job["id"]) if self.dynamic else self.role_config(role)
             runner = self.prepare_call(state, role, job, call_id, schema, info)
             batch.append((call_id, runner))
             usage.start(state, call_id, role, info["model"], info["effort"])
@@ -1081,6 +1104,7 @@ class Harness:
             raise
 
     def run_loop(self, fresh: bool = False):
+        self.validate_builder_sources()
         with self.locked(), self.record_run(state := self.open_state(fresh)):
             if state["stage"] != "completed":
                 self.assert_harness_intact(state, self.snapshot_tree())

@@ -19,7 +19,7 @@ Harness 依專案設定規劃、實作和驗證各期工作。
 
 ### 角色分工（v1.5.0-dev）
 
-新範本啟用 `routing`，會按任務類型、調查結果和驗證紀錄選擇模型。權限按角色分配。**只有 `builder` 可寫入工作區**，Luna、Sol 和 Astra 都可以擔任這個角色。舊專案若未設定 `routing` 或已關閉 `enabled`，仍按原有角色使用固定模型。詳見 [4.5](#45-任務分類與網頁研究) 和 [v1.5 改動報告](CHANGES-v1.5.md)。
+新範本啟用 `routing`，會按任務類型、調查結果和驗證紀錄選擇模型。**只有 `builder` 可寫入工作區，限用 Sol 或 Astra**。舊專案若未設定 `routing` 或已關閉 `enabled`，仍按原有角色使用固定模型，Builder 同樣受此限制。詳見 [4.5](#45-任務分類與網頁研究) 和 [v1.5 改動報告](CHANGES-v1.5.md)。
 
 | 角色 | 新範本的模型安排 | 做什麼 | 何時 |
 | ----- | ----- | ----- | ----- |
@@ -28,7 +28,7 @@ Harness 依專案設定規劃、實作和驗證各期工作。
 | `log_summary` | Luna low | 摘要節錄的測試錯誤，無權改動測試判定 | 一般階段首次出現超過 4,000 字元的長失敗輸出，每期最多一次 |
 | `planner` | `gpt-6.2-sol` medium 或 Astra high | 依調查筆記寫實作計畫 | 計畫把關前 |
 | `advisor_plan` | `gpt-6.3-astra` high | **advisor 時刻 1：計畫定案前把關**，核准或附上必須遵守的修正條款 | 每期開頭一次 |
-| `builder` | Luna medium、Sol medium／high 或 Astra high／xhigh | 寫文件、程式與測試 | 每次實作或修補 |
+| `builder` | Sol medium／high 或 Astra high／xhigh | 寫文件、程式與測試 | 每次實作或修補 |
 | `reviewer` | `gpt-6.2-sol` high | 審查候選成果 | 一般審查與複審 |
 | `advisor_triage` | `gpt-6.3-astra` high | **advisor 時刻 2：重複出錯時**分診並指定修補方向 | 審查退修達上限、Stop Hook 擋滿、或隔離驗證連續失敗 `max_verify_failures` 次 |
 | `advisor_reviewer` | `gpt-6.3-astra` medium | 審查顧問修補後的候選 | 每次顧問修補後 |
@@ -350,13 +350,17 @@ python3 -I .auto_dev/queue_runner.py watch --once
 
 停用動態派工時，請一併移除各期的 `task_type`、`doc_paths` 和 `web_research`。若仍有這些欄位，Harness 會在派工前拒絕設定，避免誤以為文件限制或研究設定仍然生效。
 
+**Builder 最低使用 Sol**，文件編輯、並行分片及重試都適用。動態派工會從 `models.builder`、`models.advisor_plan` 或 `models.advisor_triage` 取用模型，這三項均須屬 Sol 或 Astra 系列。顧問以自身角色執行時仍為唯讀。固定模式只對 `models.builder` 套用此限制。
+
+`routes` 和執行前檢查會拒絕 Luna、Terra 或未知家族。請修正報錯的模型設定再預覽，Harness 不會自動換模型或降級。Luna 的唯讀任務、工作樹隔離和預算規則維持不變。
+
 各期的 `task_type` 預設為 `auto`。Harness 參考本期規格、任務及路徑，風險規則優先於一般任務標籤。執行 `python3 -I .auto_dev/orchestrator.py routes` 可離線預覽。以下按新範本的模型設定說明。
 
 | 任務 | 調查與實作 |
 | --- | --- |
 | `feature`、`tests`、`bugfix` | 一般由 Luna low 調查。功能與測試通常用 Sol medium 實作，修錯用 Sol high。 |
 | `dependencies` | 由 Sol medium 開始調查相依關係。 |
-| `docs` | 須明確列出 `doc_paths`，不能同時指定 `builders`。低風險首輪可由 Luna medium 在隔離工作樹編輯，核對檔案範圍後才整合。 |
+| `docs` | 須明確列出 `doc_paths`，不能同時指定 `builders`。低風險首輪由 Sol medium 編輯，首次退修用 Sol high。兩者均在隔離工作樹執行，核對檔案範圍後才整合。 |
 | `architecture`、`business_logic`、`data_integrity` | 由 Astra high 調查、規劃和實作。 |
 | `high_risk` | 由 Astra high 調查與規劃，Astra xhigh 實作。 |
 

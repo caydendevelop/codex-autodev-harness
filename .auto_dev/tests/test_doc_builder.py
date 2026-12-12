@@ -105,12 +105,31 @@ class DocumentationBuilderTests(unittest.TestCase):
                 self.build(state, dispatch)
             self.assertEqual(self.h.snapshot_tree(), before)
 
-    def test_luna_worktree_integrates_named_files_then_review_runs(self):
+    def test_docs_preview_and_dispatch_keep_luna_read_only_and_sol_writing(self):
+        preview = self.helpers._run_orch(self.repo, self.fake, self.state_root, "routes")
+        self.assertEqual(preview.returncode, 0, preview.stdout + preview.stderr)
+        self.assertFalse((self.state_root / "calls.jsonl").exists())
+        phase, = json.loads(preview.stdout)["phases"]
+        self.assertEqual(phase["route"]["task_type"], "docs")
+        result = self.helpers._run_orch(self.repo, self.fake, self.state_root, "run")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.helpers._calls(self.state_root)
+        for role, step, flags in (
+            ("coordinator", "investigate", ("gpt-6-luna", "low", "read-only")),
+            ("builder", "build", ("gpt-6.2-sol", "medium", "workspace-write")),
+        ):
+            with self.subTest(role=role):
+                choice = phase["roles"][role]
+                self.assertEqual((choice["model"], choice["effort"]), flags[:2])
+                actual = [self.helpers._cli_flags(c) for c in calls if self.helpers._role_of(c) == step]
+                self.assertEqual(actual, [flags])
+
+    def test_sol_worktree_integrates_named_files_then_review_runs(self):
         result = self.helpers._run_orch(self.repo, self.fake, self.state_root, "run")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         calls = self.helpers._calls(self.state_root)
         builder, = [c for c in calls if "workspace-write" in c["args"]]
-        self.assertEqual(self.helpers._cli_flags(builder), ("gpt-6-luna", "medium", "workspace-write"))
+        self.assertEqual(self.helpers._cli_flags(builder), ("gpt-6.2-sol", "medium", "workspace-write"))
         self.assertEqual(builder["hook_env"], [])
         self.assertNotEqual((self.state_root / "builder-cwd").read_text(), str(self.repo))
         self.assertEqual((self.repo / "docs/guide.md").read_text(), "Updated")
@@ -129,14 +148,14 @@ class DocumentationBuilderTests(unittest.TestCase):
         tree = json.loads(manifest.read_text())["trees"]["documentation"]
         self.assertEqual(_git(self.repo, "show", tree + ":docs/other.md"), "Outside scope")
 
-    def test_repair_escalates_model_and_stays_isolated(self):
+    def test_repair_raises_sol_effort_and_stays_isolated(self):
         result = self.helpers._run_orch(self.repo, self.fake, self.state_root, "run",
                                         extra_env={"FAKE_CODEX_MODE": "reject_once"})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         calls = self.helpers._calls(self.state_root)
         builders = [c for c in calls if "workspace-write" in c["args"]]
         self.assertEqual([self.helpers._cli_flags(c)[:2] for c in builders],
-                         [("gpt-6-luna", "medium"), ("gpt-6.2-sol", "high")])
+                         [("gpt-6.2-sol", "medium"), ("gpt-6.2-sol", "high")])
         self.assertTrue(all(c["hook_env"] == [] for c in builders))
         self.assertEqual(len(list(self.h.state_dir.glob("p1-parallel-*/manifest.json"))), 2)
         self.assertEqual((self.repo / "docs/guide.md").read_text(), "Revised")

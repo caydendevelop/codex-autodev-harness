@@ -12,11 +12,13 @@
 | `researcher`（選用） | Luna medium | 查閱獲准的官方來源 |
 | `log_summary`（按需） | Luna low | 摘要較長的失敗紀錄，每期最多一次 |
 | `planner` | `gpt-6.2-sol` medium，判定高風險時用 Astra | 寫本期的實作計畫 |
-| `builder` | Luna、Sol 或 Astra | 實作與修補，**唯一可寫入工作區的模型角色** |
+| `builder` | Sol 或 Astra | 實作與修補，**唯一可寫入工作區的模型角色** |
 | `reviewer` | `gpt-6.2-sol` high | 審查每期成果 |
 | `advisor_*` | `gpt-6.3-astra` | 負責計畫把關、分診、修補複審和終審。修補複審用 medium，其餘用 high |
 
-一般功能用 Sol medium，一般修錯用 Sol high。明確指定 `task_type` 為 `docs` 且列出 `doc_paths` 的低風險 Markdown 編輯可交給 Luna medium。高風險或反覆失敗的工作由 Astra xhigh 實作。模型切換不改變角色權限，所有顧問仍為唯讀。
+新範本的一般功能及低風險文件編輯首輪用 Sol medium，修錯及首次退修用 Sol high。文件任務須指定 `task_type` 為 `docs` 並列出 `doc_paths`。高風險或反覆失敗的工作由 Astra xhigh 實作。Luna 的調查、研究與摘要仍為唯讀。
+
+**Builder 最低使用 Sol**，包括並行分片、重試和舊版固定模式。動態派工會檢查 `models.builder`、`models.advisor_plan` 和 `models.advisor_triage`，固定模式只檢查 `models.builder`。若指定 Luna、Terra 或未知模型家族，`routes` 和執行前檢查都會報錯，不會自動替換或降級。
 
 網頁研究預設關閉。只有在該期設定 `web_research`，列明獲准公開的問題及官方網域，才安排 Luna 查證。詳見 [v1.5 派工與研究設定](docs/CHANGES-v1.5.md)。
 

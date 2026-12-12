@@ -12,11 +12,13 @@ An outer harness that drives the official **Codex CLI** through fully automated 
 | `researcher` (optional) | Luna medium | Checks approved official sources |
 | `log_summary` (conditional) | Luna low | Summarizes lengthy failure logs at most once per phase |
 | `planner` | `gpt-6.2-sol` medium or Astra for high risk | Writes the implementation plan for the phase |
-| `builder` | Luna, Sol or Astra | Implements changes and repairs. **Only this model role has workspace write access** |
+| `builder` | Sol or Astra | Implements changes and repairs. **Only this model role has workspace write access** |
 | `reviewer` | `gpt-6.2-sol` high | Reviews each phase's result |
 | `advisor_*` | `gpt-6.3-astra` | Gates plans, triages failures, reviews repairs and makes the final assessment. Repair review uses medium effort, the other three use high |
 
-Sol medium handles typical features and Sol high handles ordinary bug fixes. Set `task_type` to `docs` and list the Markdown files under `doc_paths` to allow Luna medium to handle low-risk edits. Astra xhigh handles high-risk work and takes over after repeated failures. Permissions follow the role, so all advisors stay read-only.
+The template uses Sol medium for typical features and first-pass low-risk documentation edits. Sol high handles ordinary bug fixes and the first revision. For documentation, set `task_type` to `docs` and list the Markdown files under `doc_paths`. Astra xhigh handles high-risk work and repeated failures. Luna’s investigation, research and log summaries remain read-only.
+
+**Sol is the minimum for every builder**, including parallel workers, retries and legacy fixed assignments. Dynamic routing checks `models.builder`, `models.advisor_plan` and `models.advisor_triage`. Fixed mode checks only `models.builder`. Both `routes` and the pre-run check reject Luna, Terra and unknown model families for these settings. The harness never silently substitutes or downgrades a model.
 
 Web research is off by default. To opt in, supply a public question and approved official domains in the phase’s `web_research` setting. See [v1.5 routing and research](docs/CHANGES-v1.5.md).
 

@@ -347,8 +347,10 @@ cd ~/src/sample-todo-autodev && git status --short
 
 | 案例 | 核對重點 |
 | --- | --- |
-| 省略 `routing` 或關閉 `enabled` | 沿用固定模型。啟用後再以一般 `bugfix` 驗證 Sol high 的實作安排。 |
-| 設定 `task_type` 為 `docs` 並列出 `doc_paths` | 低風險首輪可交給 Luna medium。確認隔離工作樹沒有 Stop Hook 收據，Builder 的差異只涉及指定 Markdown 檔案，另核對 Harness 自動勾選的 `TASKS.md`。 |
+| 省略 `routing` 或關閉 `enabled` | 移除各期派工欄位，確認固定模式只對 `models.builder` 套用 Sol 或 Astra 限制。重新啟用後，以一般 `bugfix` 驗證 Sol high 的實作安排。 |
+| 動態派工的模型檢查 | 在測試副本逐一將 `models.builder`、`models.advisor_plan`、`models.advisor_triage` 的模型改成 Luna、Terra 或未知家族。確認 `routes` 報錯，離線假 CLI 測試亦應在呼叫前拒絕，沒有自動替換或降級。測完還原設定。 |
+| 設定 `task_type` 為 `docs` 並列出 `doc_paths` | 低風險首輪用 Sol medium，首次退修用 Sol high。確認隔離工作樹沒有 Stop Hook 收據，Builder 的差異只涉及指定 Markdown 檔案，另核對 Harness 自動勾選的 `TASKS.md`。 |
+| 並行分片與重試 | 核對第 9 項的每筆 Builder 紀錄，模型均屬 Sol 或 Astra，仍按次計入預算。 |
 | 設定 `task_type` 為 `high_risk` | 由 Astra 規劃、Astra xhigh 實作。確認僅 Builder 使用 `workspace-write`，驗收與審查照常執行。 |
 | 調查不足或反覆失敗 | 對照第 9 項紀錄，確認調查升級和 Astra xhigh 接手修補時仍遵守預算。 |
 | 獲准的公開研究（選用） | 按[使用指南 4.5](HARNESS_GUIDE.md#45-任務分類與網頁研究)設定。檢查 Luna medium 為唯讀，JSONL 有完成的 `web_search` 搜尋及 `turn.completed`，查詢與核准內容相符。開啟引用的官方網址逐項核對結論。 |
