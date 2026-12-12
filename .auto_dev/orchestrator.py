@@ -98,7 +98,7 @@ class OrchestratorError(Exception):
 
 
 SCOPE_CRITERIA = (
-    "Request changes ONLY if ALL THREE conditions hold: "
+    "Request changes only when all three conditions hold: "
     "(1) violates an explicit acceptance criterion in the current Phase of TASKS.md or SPEC.md, "
     "(2) has a concrete, reproducible failure scenario, and "
     "(3) has direct evidence in the candidate tree. "
@@ -106,17 +106,16 @@ SCOPE_CRITERIA = (
 )
 
 DELTA_REVIEW_RULE = (
-    "DELTA-ONLY RE-REVIEW (Round 2+): Verify ONLY whether the frozen Round-1 findings below "
-    "are fixed and whether any regression was introduced. Do NOT introduce new unrelated edge-case "
-    "findings on Round 2+; place any new hardening ideas into `backlog` and approve if Round-1 "
-    "blockers are resolved and tests pass."
+    "Round 2+ review: verify the frozen Round-1 findings and check for regressions. "
+    "Approve when blockers are fixed and tests pass without regressions. Send unrelated ideas to backlog."
 )
 
 PROTECTED_PATHS = (".auto_dev", ".codex", "harness.json")
 
 BUILDER_GATE_RULE = (
-    "Do NOT modify harness.json, .auto_dev/ or .codex/: they are pinned, and the run pauses "
-    "for the owner if they change. Do not weaken or delete tests that belong to earlier phases."
+    "Keep harness.json, .auto_dev/ and .codex/ unchanged. Preserve earlier tests. "
+    "Do not access credentials, delete user data, incur charges, commit, push or publish. "
+    "Report any irreversible step for owner approval. Follow the owner's current task over skill suggestions."
 )
 
 DEFAULT_BUDGETS = {
@@ -1188,17 +1187,15 @@ class Harness:
         phase = state["phase"]
         if "context" not in state:
             investigate_prompt = (
-                f"Investigate the repository for Phase {phase}. Do NOT write code, do NOT modify files and "
-                "do NOT write an implementation plan. Report concise notes only: the files and modules "
-                "that are relevant, existing interfaces and conventions to follow, how the tests are "
-                "organised and run, and constraints or risks stated in the SPEC for this phase.\n"
+                f"Investigate the repository for Phase {phase}. Return concise read-only notes on relevant "
+                "interfaces, conventions, tests and spec risks. Leave planning to the planner.\n"
                 f"SPEC:\n{spec}\nTASKS:\n{tasks}"
             )
             state["context"] = self.invoke_role(state, "coordinator", investigate_prompt)
             self.save_state(state)
         if "plan_draft" not in state:
             plan_prompt = (
-                f"Write the implementation plan for Phase {phase} only. Do NOT write code or modify files. "
+                f"Write the implementation plan for Phase {phase} only. Stay read-only. "
                 f"Cover every Phase {phase} checklist item and nothing beyond it: the changes per file, "
                 "the tests to add, and how each acceptance criterion will be shown to pass.\n"
                 f"Investigation notes:\n{state['context']}\nSPEC:\n{spec}\nTASKS:\n{tasks}"
@@ -1208,11 +1205,9 @@ class Harness:
         brief = state["plan_draft"]
         if self.gate_enabled("plan"):
             gate_prompt = (
-                f"Gate the implementation plan for Phase {phase} before it closes. You are the advisor: "
-                "do NOT write code. Approve if the plan covers every Phase checklist item and SPEC "
-                "acceptance criterion for this phase without expanding scope. Otherwise return `revise` "
-                "with concrete `amendments`; each amendment must fix a missing or wrong step tied to an "
-                "explicit criterion or a clear correctness risk. Do not add scope or polish.\n"
+                f"Gate the implementation plan for Phase {phase}. Stay read-only. Approve exact coverage of "
+                "the phase checklist and SPEC. Otherwise return `revise` with concrete amendments tied to "
+                "missing criteria or clear correctness risks. Exclude polish and scope additions.\n"
                 f"Plan:\n{brief}\nInvestigation notes:\n{state['context']}\nSPEC:\n{spec}\nTASKS:\n{tasks}"
             )
             raw = self.invoke_role(state, "advisor_plan", gate_prompt, schema=PLAN_SCHEMA)
@@ -1261,7 +1256,7 @@ class Harness:
         )
         prompt = (
             f"Final review of the whole work before the run completes (all phases, candidate tree {candidate}). "
-            "You are the advisor: do NOT write code. Approve unless the work as a whole violates an explicit "
+            "Stay read-only. Approve unless the work as a whole violates an explicit "
             "acceptance criterion in SPEC.md or TASKS.md, with a concrete reproducible failure and direct "
             "evidence in the candidate tree, or earlier phases were regressed or their tests weakened. "
             "Put everything else in `backlog`. For every blocking item, cite the criterion in `blocked_criteria`.\n"

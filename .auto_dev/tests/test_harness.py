@@ -36,7 +36,7 @@ with log_file.open("a") as f:
         "hook_env": sorted(k for k in os.environ if k in (
             "AUTO_DEV_RUN_ID", "AUTO_DEV_PHASE", "AUTO_DEV_STATE_DIR", "AUTO_DEV_MAX_HOOK_BLOCKS", "AUTO_DEV_TEST_TIMEOUT")),
         "prompt_head": prompt[:160],
-        "markers": [m for m in ("GATE INTEGRITY WARNINGS", "Do NOT modify harness.json", "- [ ] Implement core module",
+        "markers": [m for m in ("GATE INTEGRITY WARNINGS", "Keep harness.json", "- [ ] Implement core module",
                                 "AMEND-MARKER", "FINAL-MARKER", "NOTES: tests live")
                     if m in prompt],
     }) + "\n")
@@ -101,7 +101,7 @@ elif "Review Phase" in prompt or "Re-review Phase" in prompt:
     if mode == "always_reject":
         emit(json.dumps({"decision": "changes_requested", "findings": "Needs repair", "blocked_criteria": ["P1-1"], "backlog": ["polish"]}))
     elif mode == "reject_once":
-        if "DELTA-ONLY RE-REVIEW" in prompt:
+        if "Round 2+ review" in prompt:
             emit(json.dumps({"decision": "approve", "findings": "Round-1 blocker verified fixed.", "blocked_criteria": [], "backlog": []}))
         else:
             emit(json.dumps({"decision": "changes_requested", "findings": "Fix R1-ONLY-MARKER", "blocked_criteria": ["P1-1"], "backlog": []}))
@@ -430,7 +430,7 @@ class HarnessRegressionTests(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             calls = [json.loads(ln) for ln in (state_root / "calls.jsonl").read_text().splitlines()]
-            rereviews = [c for c in calls if "DELTA-ONLY RE-REVIEW" in c.get("prompt_head", "")]
+            rereviews = [c for c in calls if "Round 2+ review" in c.get("prompt_head", "")]
             self.assertGreaterEqual(len(rereviews), 1, calls)
             receipts = list(state_root.rglob("p1-r1-*.json"))
             self.assertEqual(len(receipts), 1)
@@ -580,7 +580,7 @@ class HarnessRegressionTests(unittest.TestCase):
             receipt = json.loads(next(state_root.rglob("p2-r1-*.json")).read_text())
             self.assertIn("tests/phase_01/test_smoke.py", receipt["gate_warnings"][0])
             builders = [c for c in self._calls(state_root) if c["prompt_head"].startswith("Implement Phase")]
-            self.assertTrue(all("Do NOT modify harness.json" in c["markers"] for c in builders))
+            self.assertTrue(all("Keep harness.json" in c["markers"] for c in builders))
 
     def test_green_cap_auto_accept_refuses_when_earlier_tests_changed(self):
         with tempfile.TemporaryDirectory() as td:
