@@ -1097,10 +1097,10 @@ class HarnessRegressionTests(unittest.TestCase):
             expected = {
                 "investigate": ("gpt-6-luna", "low", "read-only"),
                 "plan": ("gpt-6.2-sol", "medium", "read-only"),
-                "plan_gate": ("gpt-6.2-astra", "high", "read-only"),
+                "plan_gate": ("gpt-6.3-astra", "high", "read-only"),
                 "build": ("gpt-6.2-sol", "medium", "workspace-write"),
                 "review": ("gpt-6.2-sol", "high", "read-only"),
-                "final": ("gpt-6.2-astra", "high", "read-only"),
+                "final": ("gpt-6.3-astra", "high", "read-only"),
             }
             for c in calls:
                 self.assertEqual(self._cli_flags(c), expected[self._role_of(c)], c["prompt_head"])
@@ -1162,8 +1162,8 @@ class HarnessRegressionTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             flags = {self._role_of(c): self._cli_flags(c) for c in self._calls(state_root)}
             self.assertEqual(flags["plan"], ("gpt-6.2-sol", "medium", "read-only"))        # builder's model
-            self.assertEqual(flags["plan_gate"], ("gpt-6.2-astra", "high", "read-only"))   # advisor_triage's model
-            self.assertEqual(flags["final"], ("gpt-6.2-astra", "high", "read-only"))
+            self.assertEqual(flags["plan_gate"], ("gpt-6.3-astra", "high", "read-only"))   # advisor_triage's model
+            self.assertEqual(flags["final"], ("gpt-6.3-astra", "high", "read-only"))
 
     def test_planning_steps_are_not_paid_for_twice_after_a_pause(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1212,7 +1212,7 @@ class HarnessRegressionTests(unittest.TestCase):
             repair_build, advisor_review = calls[len(roles) - 3], calls[len(roles) - 2]
             self.assertIn("FINAL-MARKER", repair_build["markers"])
             self.assertTrue(advisor_review["prompt_head"].startswith("Re-review Phase 2"))
-            self.assertEqual(self._cli_flags(advisor_review), ("gpt-6.2-astra", "medium", "read-only"))
+            self.assertEqual(self._cli_flags(advisor_review), ("gpt-6.3-astra", "medium", "read-only"))
             state = self._full_state(state_root)
             self.assertEqual(state["stage"], "completed")
             self.assertEqual(state["history"][-1]["policy"], "advisor_reviewer-approved+advisor-final")

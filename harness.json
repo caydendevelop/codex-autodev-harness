@@ -28,19 +28,19 @@
       "effort": "high"
     },
     "advisor_plan": {
-      "model": "gpt-6.2-astra",
+      "model": "gpt-6.3-astra",
       "effort": "high"
     },
     "advisor_triage": {
-      "model": "gpt-6.2-astra",
+      "model": "gpt-6.3-astra",
       "effort": "high"
     },
     "advisor_reviewer": {
-      "model": "gpt-6.2-astra",
+      "model": "gpt-6.3-astra",
       "effort": "medium"
     },
     "advisor_final": {
-      "model": "gpt-6.2-astra",
+      "model": "gpt-6.3-astra",
       "effort": "high"
     }
   },
