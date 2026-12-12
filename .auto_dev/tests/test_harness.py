@@ -58,6 +58,9 @@ if sleep_for:
     time.sleep(sleep_for)
 
 def emit(text):
+    if os.environ.get("FAKE_USAGE"):
+        print(json.dumps({"type": "turn.completed", "usage": {
+            "input_tokens": 10, "cached_input_tokens": 6, "output_tokens": 5}}))
     if os.environ.get("FAKE_CODEX_STDOUT_ONLY"):
         # Ignores -o: the answer is only on stdout, with noise on stderr.
         sys.stdout.write(text + "\r\nsecond line\r\n")
@@ -243,6 +246,16 @@ def _make_repo(tmp: Path, prepare=None) -> tuple[Path, Path, Path]:
     """Create a committed repo from the template; `prepare(repo)` edits it before the commit."""
     repo = tmp / "repo"
     shutil.copytree(TEMPLATE_ROOT, repo, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".git"))
+    # The exported template fails until the user supplies project acceptance tests.
+    for phase in (1, 2):
+        smoke = repo / f"tests/phase_{phase:02d}/test_smoke.py"
+        smoke.write_text(
+            "import unittest\nfrom pathlib import Path\n\n"
+            "class FixtureSmoke(unittest.TestCase):\n"
+            "    def test_phase_exists(self):\n"
+            f"        self.assertIn('## Phase {phase}', Path('TASKS.md').read_text())\n",
+            encoding="utf-8",
+        )
     if prepare:
         prepare(repo)
     subprocess.run(["git", "init", "-b", "feat/auto-dev"], cwd=str(repo), check=True, capture_output=True)
@@ -970,8 +983,7 @@ class HarnessRegressionTests(unittest.TestCase):
 
     def test_harness_sources_stay_python39_compatible(self):
         sources = [
-            TEMPLATE_ROOT / ".auto_dev/orchestrator.py",
-            TEMPLATE_ROOT / ".auto_dev/verify.py",
+            *sorted((TEMPLATE_ROOT / ".auto_dev").glob("*.py")),
             TEMPLATE_ROOT / ".codex/stop_gate.py",
             Path(__file__).resolve(),
         ]
@@ -1386,3 +1398,117 @@ class HarnessRegressionTests(unittest.TestCase):
             self.assertTrue(reviews[0]["prompt_head"].startswith("Re-review Phase 2"), reviews[0]["prompt_head"])
             self.assertIn("FINAL-MARKER", reviews[0]["markers"])
             self.assertEqual(self._full_state(state_root)["stage"], "completed")
+
+    def test_wrong_branch_and_moved_head_stop_before_new_calls(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, fake, root = _make_repo(Path(td))
+            paused = self._run_orch(repo, fake, root, "run", extra_env={"AUTO_DEV_MAX_PHASE_CLI_CALLS": "2"})
+            self.assertEqual(paused.returncode, 2)
+            _git(repo, "switch", "-c", "another-branch")
+            for command in (("resume",), ("promote", "--manual", "wrong branch")):
+                result = self._run_orch(repo, fake, root, *command)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("Checkout changed", result.stdout)
+            _git(repo, "switch", "feat/auto-dev")
+            _git(repo, "commit", "--allow-empty", "-m", "unrelated HEAD change")
+            self.assertEqual(self._run_orch(repo, fake, root, "resume").returncode, 2)
+            self.assertEqual(len(self._calls(root)), 2)
+
+    def test_empty_checklist_never_marks_green_or_promotes(self):
+        def empty(repo):
+            (repo / "TASKS.md").write_text("## Phase 1\n\n## Phase 2\n- [ ] Other\n")
+
+        with tempfile.TemporaryDirectory() as td:
+            repo, fake, root = _make_repo(Path(td), empty)
+            res = self._run_orch(repo, fake, root, "run", extra_env={
+                "AUTO_DEV_AUTO_ACCEPT_ON_GREEN_CAP": "1", "AUTO_DEV_MAX_ADVISOR_ATTEMPTS": "0",
+                "AUTO_DEV_MAX_VERIFY_FAILURES": "1"})
+            self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+            self.assertIn("Reached max advisor", res.stdout)
+            self.assertIsNone(self._full_state(root)["last_green_tree"])
+            self.assertFalse(_git(repo, "for-each-ref", "refs/codex-harness/*/p1-last-green").strip())
+            self.assertEqual(self._run_orch(repo, fake, root, "promote", "--manual", "empty").returncode, 1)
+            self.assertEqual(self._full_state(root)["phase"], 1)
+
+    def test_review_cannot_promote_changed_candidate(self):
+        for marker in ("Review Phase 1", "Final review of the whole work"):
+            with self.subTest(marker=marker), tempfile.TemporaryDirectory() as td:
+                repo, fake, root = _make_repo(Path(td))
+                fake.write_text(FAKE_CODEX.replace('prompt = sys.stdin.read()',
+                    'prompt = sys.stdin.read()\n'
+                    f'if prompt.startswith({marker!r}): pathlib.Path("extra.txt").touch()'))
+                res = self._run_orch(repo, fake, root, "run")
+                self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+                self.assertIn("Working tree changed", res.stdout)
+                self.assertNotEqual(self._full_state(root)["stage"], "completed")
+                self.assertEqual(self._run_orch(repo, fake, root, "resume").returncode, 0)
+
+    def test_token_checkpoint_preserves_plan_and_cache_accounting(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, fake, root = _make_repo(Path(td))
+            env = {"FAKE_USAGE": "1", "AUTO_DEV_MAX_PHASE_TOKENS": "30"}
+            res = self._run_orch(repo, fake, root, "run", extra_env=env)
+            self.assertEqual(res.returncode, 2)
+            self.assertIn("Reached max phase tokens", res.stdout)
+            self.assertTrue(all("--json" in call["args"] for call in self._calls(root)))
+            totals = json.loads(self._run_orch(repo, fake, root, "status", extra_env=env).stdout)["usage"]
+            self.assertEqual((totals["total_tokens"], totals["cached_input_tokens"], totals["remaining_tokens"]),
+                             (30, 12, 0))
+            self.assertEqual(totals["by_role"]["planner"]["calls"], 1)
+            self.assertEqual(self._run_orch(repo, fake, root, "resume", extra_env=env).returncode, 2)
+            self.assertEqual(len(self._calls(root)), 2)
+            env["AUTO_DEV_MAX_PHASE_TOKENS"] = "100"
+            self.assertEqual(self._run_orch(repo, fake, root, "resume", extra_env=env).returncode, 0)
+            self.assertEqual(len(self._full_state(root)["usage"]), 11)
+            self.assertEqual(self._status(repo, fake, root)["usage"]["total_tokens"], 90)
+
+    def test_unmetered_response_pauses_with_token_limit(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, fake, root = _make_repo(Path(td))
+            result = self._run_orch(repo, fake, root, "run", extra_env={"AUTO_DEV_MAX_PHASE_TOKENS": "500"})
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(len(self._calls(root)), 1)
+            self.assertEqual(self._status(repo, fake, root)["usage"]["unknown_calls"], 1)
+            self.assertFalse(self._full_state(root)["retryable"])
+
+    def test_unchanged_checked_tree_runs_suites_once(self):
+        def count(repo):
+            cfg = json.loads((repo / "harness.json").read_text())
+            cfg["phases"] = cfg["phases"][:1]
+            cfg["phases"][0]["test_cmd"] = 'echo test >> "$FAKE_CODEX_LOG.suites"'
+            (repo / "harness.json").write_text(json.dumps(cfg))
+
+        for mode, runs in (("happy", 1), ("no_tasks_edit", 2)):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as td:
+                repo, fake, root = _make_repo(Path(td), count)
+                res = self._run_orch(repo, fake, root, "run", extra_env={"FAKE_CODEX_MODE": mode})
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertEqual((root / "calls.jsonl.suites").read_text().splitlines(), ["test"] * runs)
+
+    def test_local_schema_rejects_missing_or_malformed_fields(self):
+        orch = _load_source(TEMPLATE_ROOT / ".auto_dev/orchestrator.py", "orch_receipts")
+        for data in ({"decision": "approve", "findings": "ok"},
+                     {"decision": "approve", "findings": "ok", "blocked_criteria": {}, "backlog": []},
+                     {"decision": "changes_requested", "findings": "fix", "blocked_criteria": [], "backlog": []}):
+            with self.subTest(data=data), self.assertRaises(orch.Paused):
+                orch.Harness.parse_json_decision(None, json.dumps(data), ("approve", "changes_requested"))
+
+    def test_slow_parallel_reader_gets_the_entire_prompt(self):
+        import threading
+        orch = _load_source(TEMPLATE_ROOT / ".auto_dev/orchestrator.py", "orch_worker")
+        result = orch.run_bounded(
+            [sys.executable, "-c", "import sys,time\ntime.sleep(0.4)\nprint(len(sys.stdin.buffer.read()))"],
+            cwd=TEMPLATE_ROOT, timeout=4, input_text="x" * 1048576, cancel=threading.Event())
+        self.assertEqual(result, (0, "1048576\n", "", False))
+
+    def test_invalid_token_threshold_cannot_silently_disable_accounting(self):
+        for value in (False, -0.5, 0.5):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as td:
+                repo, fake, root = _make_repo(Path(td))
+                config = json.loads((repo / "harness.json").read_text())
+                config["budgets"]["max_phase_tokens"] = value
+                (repo / "harness.json").write_text(json.dumps(config))
+                result = self._run_orch(repo, fake, root, "run")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("must be an integer", result.stderr)
+                self.assertFalse((root / "calls.jsonl").exists())

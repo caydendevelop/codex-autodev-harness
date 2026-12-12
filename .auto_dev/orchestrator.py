@@ -7,7 +7,7 @@ Features built in from production lessons:
 - Unified hard budgets: max_advisor_attempts AND max_phase_cli_calls checked before every CLI call.
 - Anti-scope-creep 3-condition review rule applied to ALL phases.
 - Last-known-green Git tree tracking (last_green_tree) to guard against regressions.
-- Isolated candidate verification via git archive into a temp directory.
+- Isolated candidate verification via git checkout-index into a temp directory.
 - Built-in `promote --manual` command for clean conditional phase promotion with audit receipt.
 
 v1.2.3 hardening:
@@ -29,6 +29,8 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import threading
 import fcntl
 import hashlib
 import json
@@ -44,7 +46,7 @@ import time
 import types
 import uuid
 
-VERSION = "1.3.0"
+VERSION = "1.4.0-dev"
 SELF_DIR = Path(__file__).resolve().parent
 
 
@@ -79,10 +81,16 @@ class _LazyModule:
 
 
 verify = _LazyModule("verify")
+usage = _LazyModule("usage")
+parallel = _LazyModule("parallel")
 
 
 class Paused(Exception):
     pass
+
+
+class RetryableTimeout(Paused):
+    """A read-only command timed out. Only an explicit queue run may retry it."""
 
 
 class OrchestratorError(Exception):
@@ -116,6 +124,7 @@ DEFAULT_BUDGETS = {
     "max_verify_failures": 2,
     "max_advisor_attempts": 5,
     "max_phase_cli_calls": 20,
+    "max_phase_tokens": 0,
     "max_hook_blocks": 3,
     "cli_timeout_seconds": 1800,
     "test_timeout_seconds": 900,
@@ -200,7 +209,7 @@ def _kill_group(proc: subprocess.Popen):
 
 def run_bounded(cmd: list[str], *, cwd: Path, timeout: float, env: dict | None = None,
                 input_text: str | None = None, stdout_path: Path | None = None,
-                stderr_path: Path | None = None) -> tuple[int | None, str, str, bool]:
+                stderr_path: Path | None = None, cancel=None) -> tuple[int | None, str, str, bool]:
     """Run cmd in its own process group with a hard timeout.
 
     stdout and stderr go to two separate files as they are produced (temp files
@@ -212,29 +221,41 @@ def run_bounded(cmd: list[str], *, cwd: Path, timeout: float, env: dict | None =
     with contextlib.ExitStack() as stack:
         out_sink = stack.enter_context(open(stdout_path, "w+b") if stdout_path else tempfile.TemporaryFile())
         err_sink = stack.enter_context(open(stderr_path, "w+b") if stderr_path else tempfile.TemporaryFile())
+        stdin = subprocess.DEVNULL
+        if input_text is not None:
+            # A worker can start reading after several cancellation polls.
+            # A seekable input preserves the entire prompt across wait timeouts.
+            stdin = stack.enter_context(tempfile.TemporaryFile())
+            stdin.write(input_text.encode("utf-8"))
+            stdin.seek(0)
         proc = subprocess.Popen(
             cmd,
             cwd=str(cwd),
             env=env,
-            stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+            stdin=stdin,
             stdout=out_sink,
             stderr=err_sink,
             start_new_session=True,
         )
         timed_out = False
         try:
-            proc.communicate(input=input_text.encode("utf-8") if input_text is not None else None,
-                             timeout=timeout)
+            deadline = time.monotonic() + timeout
+            while True:
+                if cancel is not None and cancel.is_set():
+                    raise Paused("Parallel batch cancelled")
+                remaining = max(0, deadline - time.monotonic())
+                try:
+                    proc.wait(timeout=min(0.25, remaining) if cancel is not None else remaining)
+                    break
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= deadline:
+                        raise
         except subprocess.TimeoutExpired:
             timed_out = True
             _kill_group(proc)
         except BaseException:
             _kill_group(proc)
             raise
-        finally:
-            if proc.stdin:
-                with contextlib.suppress(OSError):
-                    proc.stdin.close()
         out_sink.seek(0)
         err_sink.seek(0)
         # Universal newlines, as subprocess's text=True gave in v1.2.2.
@@ -391,6 +412,18 @@ class Harness:
             return f"its previous_tree {str(prev)[:12]} does not exist in this repository"
         return None
 
+    def assert_checkout(self, state: dict):
+        branch = self.git("symbolic-ref", "--short", "-q", "HEAD", check=False)
+        if (not branch or branch != state.get("branch") or
+                (self.cfg.get("branch") and branch != self.cfg["branch"]) or
+                self.git("rev-parse", "HEAD") != state["base"]):
+            raise Paused(f"Checkout changed. Restore {state.get('branch')} at {state['base']} before resuming.")
+
+    def assert_candidate(self, state: dict, tree: str):
+        self.assert_checkout(state)
+        if self.snapshot_tree() != tree:
+            raise Paused("Working tree changed during verification or review. Inspect and resume for re-verification.")
+
     def require_usable_state(self, state: dict):
         problem = self.state_problem(state)
         if problem:
@@ -404,6 +437,7 @@ class Harness:
                 f"State is at Phase {state.get('phase')}, which harness.json no longer defines "
                 f"(phases: {self.phase_ids}). Restore the phase or run `orchestrator.py reset --yes`."
             )
+        self.assert_checkout(state)
         # Keep the trees this state depends on reachable, so `git gc` cannot prune them.
         self.save_ref("state-previous-tree", state["previous_tree"])
 
@@ -478,6 +512,8 @@ class Harness:
 
     def budget(self, key: str, env_override: str) -> int:
         raw = os.environ.get(env_override) or self.cfg.get("budgets", {}).get(key, DEFAULT_BUDGETS[key])
+        if type(raw) not in (int, str):
+            raise OrchestratorError(f"Budget {key} must be an integer, got {raw!r}")
         try:
             value = int(raw)
         except (TypeError, ValueError) as err:
@@ -487,10 +523,17 @@ class Harness:
             raise OrchestratorError(f"Budget {key} must be >= {minimum}, got {value}")
         return value
 
-    def check_cli_budget(self, state: dict):
+    def token_limit(self):
+        return self.budget("max_phase_tokens", "AUTO_DEV_MAX_PHASE_TOKENS")
+
+    def check_cli_budget(self, state: dict, count: int = 1):
+        try:
+            usage.guard(state, self.token_limit())
+        except ValueError as err:
+            raise Paused(str(err)) from err
         max_calls = self.budget("max_phase_cli_calls", "AUTO_DEV_MAX_PHASE_CLI_CALLS")
         used = int(state.get("phase_cli_calls", 0))
-        if used >= max_calls:
+        if used + count > max_calls:
             raise Paused(
                 f"Reached max CLI calls ({max_calls}) for Phase {state['phase']}. "
                 "Inspect logs/state before raising AUTO_DEV_MAX_PHASE_CLI_CALLS."
@@ -517,7 +560,69 @@ class Harness:
 
     def invoke_role(self, state: dict, role: str, prompt: str, schema: dict | None = None,
                     run_id: str | None = None) -> str:
-        self.check_cli_budget(state)
+        self.assert_checkout(state)
+        tree = None if role == "builder" else self.snapshot_tree()
+        job = {"id": role, "prompt": prompt, "cwd": self.repo, "call_id": run_id}
+        result = self.invoke_batch(state, role, [job], schema)[0]
+        if tree is not None:
+            self.assert_candidate(state, tree)
+            if not result:
+                raise Paused(f"{role} returned no final message")
+        return result
+
+    def invoke_batch(self, state, role, jobs, schema=None):
+        """Reserve a whole batch once. Only the locked parent mutates state."""
+        self.assert_checkout(state)
+        self.check_cli_budget(state, len(jobs))
+        batch = []
+        for job in jobs:
+            call_id = job.get("call_id") or uuid.uuid4().hex[:16]
+            info = self.role_config(role)
+            runner = self.prepare_call(state, role, job, call_id, schema)
+            batch.append((call_id, runner))
+            usage.start(state, call_id, role, info["model"], info["effort"])
+            state["usage"][call_id]["job"] = job["id"]
+            state["phase_cli_calls"] = int(state.get("phase_cli_calls", 0)) + 1
+        self.save_state(state)
+
+        cancel = threading.Event() if len(batch) > 1 else None
+        finished = {}
+        missing = set()
+
+        def execute(call):
+            key, run = call
+            try:
+                finished[key] = run(cancel)
+            except FileNotFoundError as err:
+                missing.add(key)
+                raise OrchestratorError(f"Codex CLI not found ({self.codex_bin!r}). Install it or set CODEX_CLI_BIN.") from err
+
+        try:
+            if cancel is None:
+                execute(batch[0])
+            else:
+                with ThreadPoolExecutor(max_workers=len(batch)) as pool:
+                    try:
+                        pending = [pool.submit(execute, call) for call in batch]
+                        for future in as_completed(pending):
+                            future.result()
+                    finally:
+                        cancel.set()
+        finally:
+            for call_id, _ in batch:
+                if call_id in missing:
+                    state["phase_cli_calls"] -= 1
+                    del state["usage"][call_id]
+                    continue
+                run_dir = self.state_dir / f"p{state['phase']}-{role}-{call_id}"
+                fallback = usage.finish(state, call_id, run_dir / "cli.stdout.log", call_id in finished)
+                if call_id in finished and finished[call_id] is None:
+                    finished[call_id] = fallback
+            self.save_state(state)
+        self.assert_checkout(state)
+        return [finished[key] for key, _ in batch]
+
+    def prepare_call(self, state, role, job, call_id, schema):
         role_cfg = self.role_config(role)
         model = role_cfg["model"]
         effort = role_cfg["effort"]
@@ -525,7 +630,6 @@ class Harness:
         timeout = self.budget("cli_timeout_seconds", "AUTO_DEV_CLI_TIMEOUT")
         print(f"Phase {phase}: {role} · {model} · {effort}", flush=True)
 
-        call_id = run_id or uuid.uuid4().hex[:12]
         run_dir = self.state_dir / f"p{phase}-{role}-{call_id}"
         run_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         result_file = run_dir / "result.txt"
@@ -533,7 +637,7 @@ class Harness:
         stdout_file = run_dir / "cli.stdout.log"
         stderr_file = run_dir / "cli.stderr.log"
 
-        cmd = [*shlex.split(self.codex_bin), "exec"]
+        cmd = [*shlex.split(self.codex_bin), "exec", "--json"]
         forced = self.cfg.get("auth", {}).get("forced_login_method")
         if forced:
             cmd += ["-c", f'forced_login_method="{forced}"']
@@ -550,7 +654,7 @@ class Harness:
         # The Stop Hook only gates sessions that carry these variables. Read-only
         # roles cannot fix tests, so they never get them and the hook lets them stop.
         hook_env = {}
-        if role == "builder":
+        if role == "builder" and job["cwd"] == self.repo:
             hook_env = {
                 "AUTO_DEV_RUN_ID": call_id,
                 "AUTO_DEV_PHASE": str(phase),
@@ -562,39 +666,24 @@ class Harness:
         # also stops a stale AUTO_DEV_RUN_ID in the shell from arming the hook.
         stripped = {k: v for k, v in os.environ.items() if not k.startswith("AUTO_DEV_")}
 
-        state["phase_cli_calls"] = int(state.get("phase_cli_calls", 0)) + 1
-        self.save_state(state)
+        def execute(cancel):
+            try:
+                code, _, _, timed_out = run_bounded(
+                    cmd, cwd=job["cwd"], env=self.clean_env(hook_env, base=stripped),
+                    input_text=job["prompt"], timeout=timeout, stdout_path=stdout_file,
+                    stderr_path=stderr_file, cancel=cancel,
+                )
+            finally:
+                self._write_cli_log(log_file, stdout_file, stderr_file)
+            if timed_out:
+                error = Paused if role == "builder" else RetryableTimeout
+                raise error(f"{role} CLI timed out after {timeout}s (cli_timeout_seconds) and was terminated. "
+                            f"Inspect {log_file}")
+            if code != 0:
+                raise Paused(f"{role} CLI exited {code}. Inspect {log_file}")
+            return result_file.read_text(encoding="utf-8").strip() if result_file.exists() else None
 
-        try:
-            returncode, stdout, stderr, timed_out = run_bounded(
-                cmd,
-                cwd=self.repo,
-                env=self.clean_env(hook_env, base=stripped),
-                input_text=prompt,
-                timeout=timeout,
-                stdout_path=stdout_file,
-                stderr_path=stderr_file,
-            )
-        except FileNotFoundError as err:
-            state["phase_cli_calls"] -= 1
-            self.save_state(state)
-            raise OrchestratorError(
-                f"Codex CLI not found ({cmd[0]!r}). Install it or set CODEX_CLI_BIN."
-            ) from err
-        finally:
-            # Every exit path (including interrupts): cli.log in the v1.2.2 format,
-            # built from the live files, which stay in place.
-            self._write_cli_log(log_file, stdout_file, stderr_file)
-        if timed_out:
-            raise Paused(
-                f"{role} CLI timed out after {timeout}s (cli_timeout_seconds) and was terminated. "
-                f"Inspect {log_file}"
-            )
-        if returncode != 0:
-            raise Paused(f"{role} CLI exited {returncode}. Inspect {log_file}")
-        if result_file.exists():
-            return result_file.read_text(encoding="utf-8").strip()
-        return stdout.strip()
+        return execute
 
     @staticmethod
     def _write_cli_log(log_file: Path, stdout_file: Path, stderr_file: Path):
@@ -645,6 +734,27 @@ class Harness:
                 )
             return returncode == 0, output.strip()
 
+    def acceptance(self, state: dict):
+        """Only publish a green ref for a verified candidate with non-empty checklists."""
+        phase = state["phase"]
+        tree = self.snapshot_tree()
+        self.assert_harness_intact(state, tree)
+        task_file = self.cfg.get("tasks_file", "TASKS.md")
+        tasks = self.git("show", f"{tree}:{task_file}", check=False)
+        if verify.checklist_counts(tasks, phase)[1]:
+            passed, output = self.verify_isolated(state, tree, phase, mode="all-suites")
+            if not passed:
+                return tree, False, output
+            self.assert_candidate(state, tree)
+            if self.auto_check_tasks(phase):
+                tree = self.snapshot_tree()
+        passed, output = self.verify_isolated(state, tree, phase, mode="checklist")
+        self.assert_candidate(state, tree)
+        if passed:
+            self.save_ref(f"p{phase}-last-green", tree)
+            state["last_green_tree"] = tree
+        return tree, passed, output
+
     def read_project_context(self) -> tuple[str, str]:
         spec = (self.repo / self.cfg.get("spec_file", "docs/SPEC.md")).read_text(encoding="utf-8")
         tasks = (self.repo / self.cfg.get("tasks_file", "TASKS.md")).read_text(encoding="utf-8")
@@ -659,12 +769,31 @@ class Harness:
             raise Paused(f"Invalid decision receipt: {data!r}")
         if not isinstance(data.get("findings"), str):
             raise Paused("Invalid decision receipt: missing findings string")
+        if "revise" in allowed:
+            schema = PLAN_SCHEMA
+        elif "repair" in allowed:
+            schema = TRIAGE_SCHEMA
+        else:
+            schema = REVIEW_SCHEMA
+        if set(data) != set(schema["required"]):
+            raise Paused("Invalid decision receipt: unexpected or missing fields")
+        for key, spec in schema["properties"].items():
+            if spec["type"] == "array" and (
+                    not isinstance(data[key], list) or
+                    not all(isinstance(item, str) and item.strip() for item in data[key])):
+                raise Paused(f"Invalid decision receipt: expected an array of non-empty strings for {key}")
+        if data["decision"] in ("changes_requested", "revise", "repair", "stop") and not data["findings"].strip():
+            raise Paused("Invalid decision receipt: missing explanation")
+        if data["decision"] == "changes_requested" and not data["blocked_criteria"]:
+            raise Paused("Invalid decision receipt: no blocked criteria")
+        if data["decision"] == "approve" and data.get("amendments"):
+            raise Paused("Invalid decision receipt: approval contradicts plan amendments")
         return data
 
     def init_state(self) -> dict:
         branch = self.git("rev-parse", "--abbrev-ref", "HEAD")
         expected = self.cfg.get("branch")
-        if expected and branch != expected:
+        if branch == "HEAD" or (expected and branch != expected):
             raise OrchestratorError(f"Expected branch {expected!r}, found {branch!r}")
         base_commit = self.git("rev-parse", "HEAD")
         base_tree = self.snapshot_tree()
@@ -682,7 +811,7 @@ class Harness:
             "advisor_attempt": 0,
             "phase_cli_calls": 0,
             "previous_tree": base_tree,
-            "last_green_tree": base_tree,
+            "last_green_tree": None,
             "candidate": base_tree,
             "feedback": "",
             "history": [],
@@ -693,6 +822,7 @@ class Harness:
         return state
 
     def promote_state(self, state: dict, candidate: str, policy: str):
+        self.assert_candidate(state, candidate)
         phase = state["phase"]
         state["history"].append(
             {
@@ -708,6 +838,7 @@ class Harness:
         self.save_ref("state-previous-tree", candidate)
         idx = self.phase_ids.index(phase)
         state.pop("final_rejection", None)
+        state.update(retryable=False, pause_reason=None)
         if idx + 1 >= len(self.phase_ids):
             state.update(stage="completed", candidate=candidate, previous_tree=candidate, last_green_tree=candidate)
         else:
@@ -755,18 +886,39 @@ class Harness:
         self.ensure_baseline(state)
         return state
 
+    @contextlib.contextmanager
+    def record_run(self, state):
+        state.update(retryable=False, pause_reason=None)
+        self.save_state(state)
+        try:
+            yield
+        except (Paused, OrchestratorError, KeyboardInterrupt) as err:
+            state["retryable"] = isinstance(err, RetryableTimeout)
+            state["pause_reason"] = str(err)[:1000] or "Interrupted"
+            self.save_state(state)
+            raise
+
     def run_loop(self, fresh: bool = False):
-        with self.locked():
-            state = self.open_state(fresh)
+        with self.locked(), self.record_run(state := self.open_state(fresh)):
             if state["stage"] != "completed":
                 self.assert_harness_intact(state, self.snapshot_tree())
+                for phase_cfg in self.phases:
+                    if "builders" in phase_cfg:
+                        try:
+                            parallel.validate(self, phase_cfg, phase_cfg["builders"])
+                        except ValueError as err:
+                            raise OrchestratorError(str(err)) from err
             while state["stage"] != "completed":
+                self.assert_checkout(state)
                 # Re-read each step: auto-checking edits TASKS.md, and later
                 # phases must see the boxes earlier phases have ticked.
                 spec, tasks = self.read_project_context()
                 phase = state["phase"]
                 stage = state["stage"]
 
+                if stage == "build_in_flight":
+                    raise Paused("Builder outcome unknown. Inspect the checkout and receipts, then use "
+                                 "`recover --retry` or `recover --verify`. No automatic replay.")
                 if stage == "advisor_build_in_flight":
                     raise Paused(
                         "Advisor repair outcome unknown (the previous run was interrupted mid-repair); "
@@ -788,12 +940,9 @@ class Harness:
                         "1" if self.cfg.get("budgets", {}).get("auto_accept_on_green_cap", False) else "0",
                     ) == "1"
                     if int(state.get("advisor_attempt", 0)) >= max_adv:
-                        cur_tree = self.snapshot_tree()
                         if auto_green:
-                            ok_green, green_out = self.verify_isolated(state, cur_tree, phase, mode="all-suites")
+                            cur_tree, ok_green, green_out = self.acceptance(state)
                             if ok_green:
-                                if self.auto_check_tasks(phase):
-                                    cur_tree = self.snapshot_tree()
                                 warnings = self.gate_warnings(state, cur_tree)
                                 if state.get("final_rejection"):
                                     # Green tests do not answer the advisor's final findings.
@@ -868,24 +1017,37 @@ class Harness:
 
                 if stage in ("build", "advisor_build"):
                     escalated = stage == "advisor_build"
-                    if escalated:
-                        state["stage"] = "advisor_build_in_flight"
-                        self.save_state(state)
+                    phase_cfg = self.phases[self.phase_ids.index(phase)]
+                    builders = phase_cfg.get("builders") if not (
+                        escalated or state.get("build_sessions") or state.get("feedback")) else None
+                    self.check_cli_budget(state, len(builders) if builders else 1)
+                    before = self.snapshot_tree()
+                    self.assert_harness_intact(state, before)
+                    state["stage"] = stage + "_in_flight"
+                    self.save_state(state)
                     run_id = uuid.uuid4().hex[:16]
+                    test_goal = ("Run checks relevant to your partition. The coordinator verifies the combined work."
+                                 if builders else f"Pass `.auto_dev/verify.sh {phase} --suite-only`.")
                     build_prompt = (
-                        f"Implement Phase {phase} according to the plan and pass `.auto_dev/verify.sh {phase} --suite-only` (TASKS.md boxes are checked automatically once tests pass).\n"
+                        f"Implement Phase {phase} according to the plan. {test_goal} Leave checklist updates to the harness.\n"
                         f"{BUILDER_GATE_RULE}\n"
                         f"Plan:\n{state['brief']}\n"
                         f"Investigation notes:\n{state.get('context', '')}\n"
                         f"Feedback:\n{state.get('feedback', '')}\nTASKS:\n{tasks}"
                     )
                     try:
-                        self.invoke_role(state, "builder", build_prompt, run_id=run_id)
+                        if builders:
+                            def dispatch(jobs):
+                                return self.invoke_batch(state, "builder", jobs)
+                            print(parallel.run(self, state, builders, build_prompt, dispatch), flush=True)
+                        else:
+                            self.invoke_role(state, "builder", build_prompt, run_id=run_id)
+                    except (ValueError, RuntimeError, OSError) as err:
+                        raise Paused(f"Builder integration paused: {err}") from err
                     except (Paused, OrchestratorError):
-                        # The CLI failed, timed out or was never started: the outcome is
-                        # known (no finished repair), so the same repair can be replayed.
-                        if escalated:
-                            state["stage"] = "advisor_build"
+                        # Uncertain or partially written output must be explicitly recovered.
+                        if not builders and self.snapshot_tree() == before:
+                            state["stage"] = stage
                             self.save_state(state)
                         raise
                     state["build_sessions"] = int(state.get("build_sessions", 0)) + 1
@@ -912,16 +1074,7 @@ class Harness:
 
                 if stage in ("verify", "advisor_verify"):
                     escalated = stage == "advisor_verify"
-                    candidate = self.snapshot_tree()
-                    suites_ok, verify_out = self.verify_isolated(state, candidate, phase, mode="all-suites")
-                    if suites_ok:
-                        if self.auto_check_tasks(phase):
-                            candidate = self.snapshot_tree()
-                        state["last_green_tree"] = candidate
-                        self.save_ref(f"p{phase}-last-green", candidate)
-                        ok, verify_out = self.verify_isolated(state, candidate, phase, mode="checklist")
-                    else:
-                        ok = False
+                    candidate, ok, verify_out = self.acceptance(state)
                     if not ok:
                         feedback = f"Isolated verification failed:\n{verify_out[-1200:]}"
                         if escalated:
@@ -943,6 +1096,7 @@ class Harness:
                         self.save_state(state)
                         continue
 
+                    _, tasks = self.read_project_context()
                     state["verify_failures"] = 0
                     state["candidate"] = candidate
                     self.save_ref(f"p{phase}-candidate-{state['reviews'] + 1}", candidate)
@@ -975,7 +1129,9 @@ class Harness:
                             f"Diff stat vs previous_tree:\n{diff_stat}\n"
                             f"Isolated verifier output:\n{verify_out[-1000:]}\nTASKS:\n{tasks}"
                         )
+                    self.assert_candidate(state, candidate)
                     raw = self.invoke_role(state, role, review_prompt, schema=REVIEW_SCHEMA)
+                    self.assert_candidate(state, candidate)
                     decision = self.parse_json_decision(raw, ("approve", "changes_requested"))
                     state["reviews"] = int(state.get("reviews", 0)) + 1
                     receipt = {
@@ -1115,6 +1271,7 @@ class Harness:
             f"SPEC:\n{spec}\nTASKS:\n{tasks}"
         )
         raw = self.invoke_role(state, "advisor_final", prompt, schema=REVIEW_SCHEMA)
+        self.assert_candidate(state, candidate)
         decision = self.parse_json_decision(raw, ("approve", "changes_requested"))
         receipt = {
             "phase": phase,
@@ -1176,6 +1333,8 @@ class Harness:
                 "build_sessions",
                 "advisor_attempt",
                 "phase_cli_calls",
+                "pause_reason",
+                "retryable",
                 "last_green_tree",
                 "candidate",
                 "harness_baseline",
@@ -1186,6 +1345,17 @@ class Harness:
         problem = self.state_problem(state)
         if problem:
             summary["state_problem"] = f"State does not belong to this repository: {problem}"
+        # Status must never import an unpinned helper from a changed checkout.
+        baseline = state.get("harness_baseline")
+        if not problem and baseline:
+            expected = self.git("rev-parse", "--verify", f"{baseline}:.auto_dev/usage.py", check=False)
+            actual = self.git("hash-object", "--no-filters", str(SELF_DIR / "usage.py"), check=False)
+            if expected and expected == actual:
+                limit = self.token_limit()
+                totals = usage.summary(state, limit)
+                totals["remaining_tokens"] = (max(0, limit - totals["total_tokens"])
+                                              if limit and totals["complete"] else None)
+                summary["usage"] = totals
         print(json.dumps(summary, indent=2, ensure_ascii=False))
 
     def require_state(self) -> dict:
@@ -1202,12 +1372,7 @@ class Harness:
                 raise OrchestratorError("All configured phases are already completed; nothing to promote.")
             self.ensure_baseline(state)
             phase = state["phase"]
-            candidate = self.snapshot_tree()
-            ok, out = self.verify_isolated(state, candidate, phase, mode="all-suites")
-            if ok:
-                if self.auto_check_tasks(phase):
-                    candidate = self.snapshot_tree()
-                ok, out = self.verify_isolated(state, candidate, phase, mode="checklist")
+            candidate, ok, out = self.acceptance(state)
             if not ok:
                 raise OrchestratorError(f"Cannot manually promote: Phase {phase} checklist failed:\n{out}")
             for warning in self.gate_warnings(state, candidate):
@@ -1231,7 +1396,9 @@ class Harness:
         with self.locked():
             state = self.require_state()
             stage = state["stage"]
-            if stage == "advisor_build_in_flight":
+            if stage == "build_in_flight":
+                new_stage = "build" if action == "retry" else "verify"
+            elif stage == "advisor_build_in_flight":
                 new_stage = "advisor_build" if action == "retry" else "advisor_verify"
             elif stage == "advisor_stopped" and action == "retry":
                 new_stage = "handoff"
@@ -1325,9 +1492,9 @@ def main() -> int:
                            help="Start from the first phase even if state for this repository exists under another path")
     p_prom = sub.add_parser("promote")
     p_prom.add_argument("--manual", required=True, help="Audit reason for owner conditional promotion")
-    p_rec = sub.add_parser("recover", help="Leave the advisor_build_in_flight / advisor_stopped stage")
+    p_rec = sub.add_parser("recover", help="Recover interrupted builders or stopped triage")
     rec_mode = p_rec.add_mutually_exclusive_group(required=True)
-    rec_mode.add_argument("--retry", action="store_true", help="Replay the advisor repair (or request a new triage)")
+    rec_mode.add_argument("--retry", action="store_true", help="Replay the build or repair, or request a new triage")
     rec_mode.add_argument("--verify", action="store_true", help="Treat the working tree as the finished repair")
     p_rec.add_argument("--reason", default="", help="Audit note")
     p_pin = sub.add_parser("pin", help="Accept current harness.json/.auto_dev/.codex as the protected baseline")

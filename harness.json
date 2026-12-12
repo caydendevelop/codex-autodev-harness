@@ -49,6 +49,7 @@
     "max_verify_failures": 2,
     "max_advisor_attempts": 5,
     "max_phase_cli_calls": 20,
+    "max_phase_tokens": 0,
     "max_hook_blocks": 3,
     "cli_timeout_seconds": 1800,
     "test_timeout_seconds": 900,
