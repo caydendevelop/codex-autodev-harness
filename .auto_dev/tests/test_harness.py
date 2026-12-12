@@ -63,7 +63,7 @@ def emit(text):
             "input_tokens": 10, "cached_input_tokens": 6, "output_tokens": 5}}))
     if os.environ.get("FAKE_CODEX_STDOUT_ONLY"):
         # Ignores -o: the answer is only on stdout, with noise on stderr.
-        sys.stdout.write(text + "\r\nsecond line\r\n")
+        sys.stdout.write(text + ("\r\n" if "--output-schema" in args else "\r\nsecond line\r\n"))
         sys.stdout.flush()
         print("STDERR-NOISE: deprecation warning", file=sys.stderr, flush=True)
     elif out_path:
@@ -72,7 +72,18 @@ def emit(text):
         print(text)
 
 if prompt.startswith("Investigate the repository"):
-    emit("NOTES: tests live under tests/phase_NN; follow existing style.")
+    notes = "NOTES: tests live under tests/phase_NN; follow existing style."
+    if "--output-schema" in args:
+        if os.environ.get("FAKE_CODEX_STDOUT_ONLY"):
+            notes += "\nsecond line"
+        model = args[args.index("--model") + 1]
+        decision = json.loads(os.environ.get("FAKE_INVESTIGATION", "{}")).get(model, "ready")
+        emit(json.dumps({"decision": decision, "notes": notes}))
+    else:
+        emit(notes)
+elif prompt.startswith("Summarize failed tests"):
+    assert "EXAMPLE-PRIVATE" not in prompt
+    emit("The first test failed before cleanup.")
 elif prompt.startswith("Write the implementation plan"):
     emit("1. Implement phase cleanly and pass verifier.")
 elif prompt.startswith("Gate the implementation plan"):
