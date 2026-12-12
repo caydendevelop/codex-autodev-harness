@@ -1,6 +1,12 @@
 # 變更紀錄
 
-各版本的完整改動報告與審查紀錄見 [`CHANGES-v1.3.md`](CHANGES-v1.3.md)、[`CHANGES-v1.2.3.md`](CHANGES-v1.2.3.md)。
+完整改動報告見 [v1.5](CHANGES-v1.5.md)、[v1.3](CHANGES-v1.3.md)、[v1.2.3](CHANGES-v1.2.3.md)。
+
+## v1.5.0-dev（預發版）
+
+- 新範本開啟 `routing`，可用 `python3 -I .auto_dev/orchestrator.py routes` 離線預覽。未設定或停用時沿用固定角色模型。
+- 調查可由 Luna 升至 Sol、Astra。文件工作可由 Luna 修改指定 Markdown 檔案。高風險工作由 Astra 規劃及實作，反覆失敗時亦由 Astra 接手修補。只有 `builder` 角色有工作區寫入權限。
+- 各期可用 `web_research` 授權 Luna 針對公開問題查閱指定官方網域。預設不啟用。真實 CLI 驗收步驟見 [VM 指南](HARNESS_VM_TEST_GUIDE.md)。
 
 ## v1.4.0-dev（預發版）
 

@@ -4,17 +4,21 @@
 
 用官方 **Codex CLI** 全自動開發軟體的外層 harness：你寫好規格（`docs/SPEC.md`）和分期任務清單（`TASKS.md`），它就一期一期地規劃、實作、測試、審查並升階，直到全部完成。harness 與語言無關，Python、Go、TypeScript、Swift、Rust 都能用，只要每期能用一行指令跑測試。
 
-**v1.4.0-dev 預發版**。下表列出新範本的預設值，既有專案繼續使用自己的 `harness.json`。
+**v1.5.0-dev 預發版**。新範本啟用 `routing`，按每期任務、風險和執行結果選模型。舊專案若沒有 `routing` 或設定 `"enabled": false`，仍按角色使用固定模型。
 
-| 角色 | 預設模型 | 做什麼 |
+| 角色 | 新範本常見安排 | 做什麼 |
 | --- | --- | --- |
-| `coordinator` | `gpt-6-luna` low | 調查 repo，整理背景筆記（不寫計畫） |
-| `planner` | `gpt-6.2-sol` medium | 寫本期的實作計畫 |
-| `builder` | `gpt-6.2-sol` medium | 寫程式與測試，**唯一能修改檔案的角色** |
+| `coordinator` | `gpt-6-luna` low → Sol medium → Astra high | 調查 repo，必要時逐級深入 |
+| `researcher`（選用） | Luna medium | 查閱獲准的官方來源 |
+| `log_summary`（按需） | Luna low | 摘要較長的失敗紀錄，每期最多一次 |
+| `planner` | `gpt-6.2-sol` medium，判定高風險時用 Astra | 寫本期的實作計畫 |
+| `builder` | Luna、Sol 或 Astra | 實作與修補，**唯一可寫入工作區的模型角色** |
 | `reviewer` | `gpt-6.2-sol` high | 審查每期成果 |
 | `advisor_*` | `gpt-6.3-astra` | 負責計畫把關、分診、修補複審和終審。修補複審用 medium，其餘用 high |
 
-Orchestrator 依設定觸發計畫把關和終審。顧問只做決策，寫入由 Builder 負責。
+一般功能用 Sol medium，一般修錯用 Sol high。明確指定 `task_type` 為 `docs` 且列出 `doc_paths` 的低風險 Markdown 編輯可交給 Luna medium。高風險或反覆失敗的工作由 Astra xhigh 實作。模型切換不改變角色權限，所有顧問仍為唯讀。
+
+網頁研究預設關閉。只有在該期設定 `web_research`，列明獲准公開的問題及官方網域，才安排 Luna 查證。詳見 [v1.5 派工與研究設定](docs/CHANGES-v1.5.md)。
 
 其他防線：
 
@@ -34,10 +38,10 @@ Orchestrator 依設定觸發計畫把關和終審。顧問只做決策，寫入�
 
 ### 1. 建立專案
 
-請使用新目錄，先確認來源是要驗收的 v1.4.0-dev 提交。若預設分支仍為舊版，clone 後先切換到已核對的提交，再匯出。
+請使用新目錄，先確認來源是要驗收的 v1.5.0-dev 提交。若預設分支仍為舊版，clone 後先切換到已核對的提交，再匯出。
 
 ```bash
-git clone https://github.com/caydendevelop/codex-autodev-harness ~/tmp/codex-autodev-harness
+git clone --branch codex/astra-6-3-harness https://github.com/caydendevelop/codex-autodev-harness ~/tmp/codex-autodev-harness
 mkdir -p ~/src
 mkdir ~/src/my-project && git -C ~/tmp/codex-autodev-harness archive HEAD | tar -xf - -C ~/src/my-project
 cd ~/src/my-project && git init -b master
@@ -49,11 +53,12 @@ cd ~/src/my-project && git init -b master
 
 - **`docs/SPEC.md`**：要做什麼、驗收標準。
 - **`TASKS.md`**：用 `## Phase 1`、`## Phase 2`… 分期，每期列 2–4 個具體可測的核取項（`- [ ]`）。不用自己打勾，測試全過時 harness 會自動勾選。
-- **`harness.json`**：在範本裡至少改專案名稱，以及每期的測試指令（以下只列出要改的欄位）：
+- 在 **`harness.json`** 範本修改專案名稱和各期測試指令。以下節錄保留預設派工設定。
 
 ```json
 {
   "project_name": "my-project",
+  "routing": {"enabled": true, "high_risk_paths": []},
   "phases": [
     {"id": 1, "name": "Phase 1 — Core", "test_cmd": "python3 -m unittest discover -s tests/phase_01 -v", "test_paths": ["tests/phase_01"]},
     {"id": 2, "name": "Phase 2 — Features", "test_cmd": "python3 -m unittest discover -s tests/phase_02 -v", "test_paths": ["tests/phase_02"]}
@@ -83,9 +88,17 @@ codex -c 'forced_login_method="chatgpt"' login
 codex -c 'forced_login_method="chatgpt"'
 ```
 
-進入 Codex 後確認信任工作目錄，輸入 `/hooks` 信任 `.codex/hooks.json`，然後 `/exit`。串行 Builder 結束前，Stop Hook 會先跑當期測試，失敗時要求修正。
+進入 Codex 後確認信任工作目錄，輸入 `/hooks` 信任 `.codex/hooks.json`，然後 `/exit`。主工作樹的 Builder 結束前，Stop Hook 會先跑當期測試，失敗時要求修正。
 
 ### 5. 開始自動開發
+
+先離線預覽各期派工。`routes` 不呼叫模型，實際派工可能隨調查與驗證結果調整。
+
+```bash
+python3 -I .auto_dev/orchestrator.py routes
+```
+
+確認後開始執行。
 
 ```bash
 python3 -I .auto_dev/orchestrator.py run
@@ -121,6 +134,7 @@ git diff master -- harness.json .auto_dev .codex
 
 | 指令 | 用途 |
 | --- | --- |
+| `routes` | 離線預覽任務分類與模型安排 |
 | `status` | 目前期別、階段、呼叫次數、`usage` 與 state 目錄 |
 | `run` / `resume` | 開始，或從上次停下的地方接著跑 |
 | `pin "<原因>"` | 你自己改了 `harness.json`、`.auto_dev/` 或 `.codex/` 後，接受新版本 |

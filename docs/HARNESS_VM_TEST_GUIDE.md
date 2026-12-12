@@ -1,10 +1,10 @@
-# Codex AutoDev Harness v1.4.0-dev｜UTM VM 真實 Codex CLI 驗收指南
+# Codex AutoDev Harness v1.5.0-dev｜UTM VM 真實 Codex CLI 驗收指南
 
 本預發版目前只用假 CLI 離線驗證。以下以兩期 Python 待辦清單專案記錄真實 CLI 的驗收步驟。
 
 2026-12-01 的 UTM Linux VM 實測使用 v1.3 和 Codex CLI v0.172.0，歷史結果見 [v1.3 第 8 節](CHANGES-v1.3.md)。
 
-串行流程若一次通過，預計共 11 次模型呼叫，每期最多 14 次。真實驗收會消耗訂閱額度。
+這份範例每期上限 14 次 CLI 呼叫。調查升級、網頁研究及重試均會佔用預算。真實驗收會消耗訂閱額度。先用 `routes` 離線預覽[派工規則](CHANGES-v1.5.md)。
 
 > 以下在 VM 的 Linux 終端機執行。先確認範例與自檢目錄都是新路徑。已有檔案時另選新目錄，並同步調整後續指令。
 
@@ -41,10 +41,10 @@ codex -c 'forced_login_method="chatgpt"' login status
 
 ```bash
 mkdir -p ~/tmp
-git clone https://github.com/caydendevelop/codex-autodev-harness ~/tmp/harness-selftest
+git clone --branch codex/astra-6-3-harness https://github.com/caydendevelop/codex-autodev-harness ~/tmp/harness-selftest
 ```
 
-切換到要驗收的 v1.4.0-dev 提交，記錄 `git -C ~/tmp/harness-selftest rev-parse HEAD`、CLI 版本及可用的模型。若這份 checkout 仍是 v1.3，先取得預發版再繼續。
+切換到要驗收的 v1.5.0-dev 提交，記錄 `git -C ~/tmp/harness-selftest rev-parse HEAD`、CLI 版本及帳戶可用的模型與推理級別。若 checkout 仍是舊版，先取得預發版再繼續。
 
 ```bash
 cd ~/tmp/harness-selftest && python3 -m unittest discover -s .auto_dev/tests
@@ -131,6 +131,7 @@ cat << 'EOF' > harness.json
     "auto_accept_on_green_cap": false
   },
   "advisor_gates": {"plan": true, "final": true},
+  "routing": {"enabled": true, "high_risk_paths": []},
   "phases": [
     {
       "id": 1,
@@ -178,13 +179,16 @@ codex -c 'forced_login_method="chatgpt"'
 ```bash
 cd ~/src/sample-todo-autodev
 python3 -I .auto_dev/orchestrator.py status
+python3 -I .auto_dev/orchestrator.py routes
 ```
+
+`status` 應顯示 `"initialized": false` 與 `"harness_version": "1.5.0-dev"`。若狀態屬其他專案，先核對路徑與分支。移動過的專案用 `adopt`，原路徑殘留的舊狀態才用 `reset --yes` 封存。
+
+記下 `routes` 的初始派工。這份範例啟用動態選擇，沒有設定網頁研究。確認模型與額度合適後再開始。
 
 ```bash
 python3 -I .auto_dev/orchestrator.py run
 ```
-
-`status` 應顯示 `"initialized": false` 與 `"harness_version": "1.4.0-dev"`。若狀態屬其他專案，先核對路徑與分支。移動過的專案用 `adopt`，原路徑殘留的舊狀態才用 `reset --yes` 封存。
 
 ### 3.2 終端機 B：設定 `STATE_DIR` 並監看
 
@@ -245,7 +249,7 @@ grep -L -- '--- STDERR ---' "$STATE_DIR"/p*-*/cli.log; echo "(above: files WITHO
 
 **預期**：說明行上方沒有列出任何檔案。
 
-### 第 3 項：Stop Hook 只作用於串行 Builder
+### 第 3 項　Stop Hook 只作用於主工作樹的 Builder
 
 ```bash
 ls "$STATE_DIR"/hook-receipts/ 2>/dev/null || echo "NO RECEIPTS"
@@ -306,15 +310,23 @@ python3 -I -c 'import json,sys; [print(h.get("phase"), h.get("decision"), h.get(
 ### 第 9 項：每期呼叫次數在預算內
 
 ```bash
-for n in 1 2; do echo "Phase $n: $(ls -d "$STATE_DIR"/p$n-*/ 2>/dev/null | wc -l) calls"; done
+python3 -I - "$STATE_DIR/state.json" <<'PY'
+from collections import Counter
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    rows = json.load(f)["usage"].values()
+print("Calls by phase", Counter(r["phase"] for r in rows))
+for key, count in sorted(Counter((r["phase"], r["role"], r["model"], r["effort"]) for r in rows).items()):
+    print(*key, count)
+PY
 ```
 
-**預期**：每期都不超過 14（`max_phase_cli_calls`）。一切順利時 Phase 1 為 5、Phase 2 為 6（含終審）。第 3.3 節中斷的那次 Builder 呼叫也會算進去。
+每期都應在 `max_phase_cli_calls` 以內。新範例的用量紀錄包含第 3.3 節中斷的 Builder 呼叫，並行分片各算一次。與終端機 A 的角色、模型、推理級別逐一核對。
 
 ### 第 10 項：唯讀角色沒有寫入
 
 ```bash
-for d in "$STATE_DIR"/p*-coordinator-*/ "$STATE_DIR"/p*-planner-*/ "$STATE_DIR"/p*-advisor_*/ "$STATE_DIR"/p*-reviewer-*/; do [ -d "$d" ] && grep -Hi "sandbox" "$d/cli.stderr.log" "$d/cli.stdout.log" 2>/dev/null | head -n 1; done
+for d in "$STATE_DIR"/p*-coordinator-*/ "$STATE_DIR"/p*-researcher-*/ "$STATE_DIR"/p*-planner-*/ "$STATE_DIR"/p*-advisor_*/ "$STATE_DIR"/p*-reviewer-*/; do [ -d "$d" ] && grep -Hi "sandbox" "$d/cli.stderr.log" "$d/cli.stdout.log" 2>/dev/null | head -n 1; done
 ```
 
 ```bash
@@ -328,6 +340,18 @@ cd ~/src/sample-todo-autodev && git status --short
 逐期保存 `python3 -I .auto_dev/orchestrator.py status` 的 `usage`。對照本機 `cli.stdout.log` 的 `turn.completed`，確認輸入加輸出等於已知總量，快取計入輸入一次。停用上限或用量未知時，`remaining_tokens` 應為 `null`。另在新範例用 `AUTO_DEV_MAX_PHASE_TOKENS=1` 檢查派工前暫停，單次或整批可超額。用量無法判定時，啟用門檻亦應暫停。
 
 如需驗證並行與佇列，按[使用指南 4.4](HARNESS_GUIDE.md#44-並行實作與專案佇列)另建分片互斥的範例。核對首輪分片沒有 Stop Hook、整合後有驗收、修補串行。確認 `watch --once` 只讀取佇列，`run` 只自動重試可重試的唯讀逾時。未實測的項目標為略過。
+
+### 第 12 項　任務分類、升級與網頁研究
+
+另建無敏感資料的測試專案，在首次 `run` 前調整各期設定。各案例先執行 `python3 -I .auto_dev/orchestrator.py routes`。分開記錄預覽與真實執行結果，未跑的項目填「略過」。
+
+| 案例 | 核對重點 |
+| --- | --- |
+| 省略 `routing` 或關閉 `enabled` | 沿用固定模型。啟用後再以一般 `bugfix` 驗證 Sol high 的實作安排。 |
+| 設定 `task_type` 為 `docs` 並列出 `doc_paths` | 低風險首輪可交給 Luna medium。確認隔離工作樹沒有 Stop Hook 收據，Builder 的差異只涉及指定 Markdown 檔案，另核對 Harness 自動勾選的 `TASKS.md`。 |
+| 設定 `task_type` 為 `high_risk` | 由 Astra 規劃、Astra xhigh 實作。確認僅 Builder 使用 `workspace-write`，驗收與審查照常執行。 |
+| 調查不足或反覆失敗 | 對照第 9 項紀錄，確認調查升級和 Astra xhigh 接手修補時仍遵守預算。 |
+| 獲准的公開研究（選用） | 按[使用指南 4.5](HARNESS_GUIDE.md#45-任務分類與網頁研究)設定。檢查 Luna medium 為唯讀，JSONL 有完成的 `web_search` 搜尋及 `turn.completed`，查詢與核准內容相符。開啟引用的官方網址逐項核對結論。 |
 
 ---
 
@@ -380,6 +404,8 @@ diff -rq -x __pycache__ ~/tmp/harness-selftest/.auto_dev .auto_dev; diff -rq -x 
 | 第 9 項：每期呼叫次數 ≤ 14 | | Phase 1／2 的次數 |
 | 第 10 項：唯讀角色無寫入 | | |
 | 第 11 項：用量與門檻 | | 已知總量及未量得的呼叫數 |
+| 第 12 項　模型派工與權限 | | 區分離線預覽和實際呼叫，記錄升級情況 |
+| 選用的網頁研究 | | 核准網域、搜尋事件、人工核對結果 |
 | 選用：並行與佇列 | | 各自列結果 |
 | 5. 成品驗收（`exit=0`、`summary` 正確、閘門無差異） | | |
 
