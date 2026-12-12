@@ -4,7 +4,7 @@
 
 用官方 **Codex CLI** 全自動開發軟體的外層 harness：你寫好規格（`docs/SPEC.md`）和分期任務清單（`TASKS.md`），它就一期一期地規劃、實作、測試、審查並升階，直到全部完成。harness 與語言無關，Python、Go、TypeScript、Swift、Rust 都能用，只要每期能用一行指令跑測試。
 
-**設計重點：便宜的模型做大部分工作，最強的模型只做決策。**
+**v1.4.0-dev 預發版**。下表列出新範本的預設值，既有專案繼續使用自己的 `harness.json`。
 
 | 角色 | 預設模型 | 做什麼 |
 | --- | --- | --- |
@@ -12,35 +12,38 @@
 | `planner` | `gpt-6.2-sol` medium | 寫本期的實作計畫 |
 | `builder` | `gpt-6.2-sol` medium | 寫程式與測試，**唯一能修改檔案的角色** |
 | `reviewer` | `gpt-6.2-sol` high | 審查每期成果 |
-| `advisor_*` | `gpt-6.2-astra` | 只在三個時刻出場、永遠不寫程式：**計畫定案前把關**、**重複出錯時分診**、**全部完成前終審** |
+| `advisor_*` | `gpt-6.3-astra` | 負責計畫把關、分診、修補複審和終審。修補複審用 medium，其餘用 high |
 
-這三個時刻由程式強制觸發，不靠模型自己判斷何時該求助。
+Orchestrator 依設定觸發計畫把關和終審。顧問只做決策，寫入由 Builder 負責。
 
 其他防線：
 
 - **測試由 harness 自己驗**：每個候選版本都在臨時目錄獨立跑全部累積測試，不採信模型「我測過了」的說法。
 - **閘門檔案受保護**：`harness.json`、`.auto_dev/`、`.codex/` 一旦被改動就暫停，Builder 無法靠改測試指令過關。
-- **不會燒光額度**：每期有 CLI 呼叫次數與修補次數上限，達到就暫停等你決定。
-- **隨時可中斷、可續跑**：狀態存在 repo 外，`Ctrl+C`、當機、重開機後都能接著跑，已完成的步驟不重複付費。
+- **預算**。每期有 CLI 呼叫與修補次數上限，可另設 token 門檻。
+- **續跑**。狀態保存在 repo 外。續跑時核對分支和 HEAD，升階前核對候選樹。每期至少要有一個有效的核取項。
 
 ## 需求
 
 - macOS 或 Linux、Python 3.9 以上、Git
 - 官方 [Codex CLI](https://github.com/openai/codex)，以 ChatGPT 訂閱登入
 
-> 已驗證的組合：macOS 上 UTM VM 內的 Linux，搭配 Codex CLI v0.172.0，跑完內建的兩期範例專案。尚未在大型專案或 macOS 主機上直接驗證，詳見[驗證狀態](#驗證狀態)。
+> v1.3 在 UTM Linux VM 通過真實 Codex CLI v0.172.0 驗收。本預發版目前只用假 CLI 做離線驗證。
 
 ## 快速上手
 
 ### 1. 建立專案
 
+請使用新目錄，先確認來源是要驗收的 v1.4.0-dev 提交。若預設分支仍為舊版，clone 後先切換到已核對的提交，再匯出。
+
 ```bash
 git clone https://github.com/caydendevelop/codex-autodev-harness ~/tmp/codex-autodev-harness
-mkdir -p ~/src/my-project && git -C ~/tmp/codex-autodev-harness archive HEAD | tar -xf - -C ~/src/my-project
+mkdir -p ~/src
+mkdir ~/src/my-project && git -C ~/tmp/codex-autodev-harness archive HEAD | tar -xf - -C ~/src/my-project
 cd ~/src/my-project && git init -b master
 ```
 
-匯出的只有 harness 本身與三個範本檔（`docs/SPEC.md`、`TASKS.md`、`harness.json`），本 README 與說明文件不會帶進你的專案。`.auto_dev/LICENSE` 請保留（MIT 授權要求）。
+請匯出到新目錄，保留 `.auto_dev/LICENSE`（MIT 授權要求）。匯出內容包括兩期的測試範本。**首次執行前，先把 `tests/phase_01/test_smoke.py` 和 `tests/phase_02/test_smoke.py` 的佔位測試換成實際驗收測試**，否則會刻意失敗。套用到既有專案時，先比對檔案並保留原有測試。
 
 ### 2. 寫規格、任務清單與設定
 
@@ -80,7 +83,7 @@ codex -c 'forced_login_method="chatgpt"' login
 codex -c 'forced_login_method="chatgpt"'
 ```
 
-進入 Codex 後確認信任工作目錄，輸入 `/hooks` 信任 `.codex/hooks.json`，然後 `/exit`。Stop Hook 會在 Builder 想結束時先跑當期測試，沒過就請它繼續修。
+進入 Codex 後確認信任工作目錄，輸入 `/hooks` 信任 `.codex/hooks.json`，然後 `/exit`。串行 Builder 結束前，Stop Hook 會先跑當期測試，失敗時要求修正。
 
 ### 5. 開始自動開發
 
@@ -110,7 +113,7 @@ git diff master -- harness.json .auto_dev .codex
 
 這行應該沒有輸出（閘門檔案沒被動過）。接著抽讀 Builder 寫的測試是否真的對應規格，確認沒問題再自行提交與合併。完整的審閱清單見[使用指南 3.7](docs/HARNESS_GUIDE.md)。
 
-**第一次使用建議**：先照[使用指南第 3 節](docs/HARNESS_GUIDE.md)跑內建的兩期待辦清單範例，約 15–30 分鐘、十幾次 Codex 呼叫，就能確認你的環境可用。
+首次使用可依[使用指南第 3 節](docs/HARNESS_GUIDE.md)試跑兩期的待辦清單範例。
 
 ## 常用指令
 
@@ -118,11 +121,11 @@ git diff master -- harness.json .auto_dev .codex
 
 | 指令 | 用途 |
 | --- | --- |
-| `status` | 目前的期別、階段、呼叫次數與 state 目錄 |
+| `status` | 目前期別、階段、呼叫次數、`usage` 與 state 目錄 |
 | `run` / `resume` | 開始，或從上次停下的地方接著跑 |
 | `pin "<原因>"` | 你自己改了 `harness.json`、`.auto_dev/` 或 `.codex/` 後，接受新版本 |
 | `promote --manual "<原因>"` | 測試全過、你決定直接接受當期並進入下一期 |
-| `recover --retry` / `recover --verify` | 從「修補結果未知」或「顧問建議停止」的狀態繼續 |
+| `recover --retry` / `recover --verify` | `build_in_flight` 或 `advisor_build_in_flight` 中斷時，檢查工作樹後選重試或直接驗證，再 `resume`。`advisor_stopped` 只適用 `--retry` |
 | `reset --yes` | 封存此路徑的 state（不刪除），下次從第一期重新開始 |
 | `adopt <舊 state 目錄>` | repo 搬家或改名後，接手原本的進度 |
 
@@ -132,6 +135,10 @@ git diff master -- harness.json .auto_dev .codex
 AUTO_DEV_MAX_PHASE_CLI_CALLS=30 AUTO_DEV_MAX_ADVISOR_ATTEMPTS=8 python3 -I .auto_dev/orchestrator.py resume
 ```
 
+`status` 的 `usage` 按角色、模型彙總本期輸入、輸出和快取。`budgets.max_phase_tokens` 預設 `0`（停用），可用 `AUTO_DEV_MAX_PHASE_TOKENS` 覆寫。上限在派工前檢查，單次或整批可超額。啟用後用量不明會暫停。停用或用量不明時 `remaining_tokens` 為 `null`。
+
+各期可選填 `builders` 讓 2–4 位 Builder 以互斥路徑並行做首輪實作。分片共用 Git refs、停用 Stop Hook，整合後統一驗收，後續修補串行。多專案可用 `.auto_dev/queue_runner.py` 手動排隊，詳見[分工與佇列](docs/HARNESS_GUIDE.md#44-並行實作與專案佇列)。
+
 ## 暫停時怎麼辦
 
 | 訊息 | 處置 |
@@ -139,14 +146,14 @@ AUTO_DEV_MAX_PHASE_CLI_CALLS=30 AUTO_DEV_MAX_ADVISOR_ATTEMPTS=8 python3 -I .auto
 | `Reached max CLI calls (N)` | 該期呼叫次數用完。看最新的審查收據確認有進展，再用 `AUTO_DEV_MAX_PHASE_CLI_CALLS` 調高後 `resume` |
 | `Reached max advisor attempts (N)` | 顧問修補次數用完。先跑 `.auto_dev/verify.sh <期別> --suite-only` 看測試狀態，再決定調高 `AUTO_DEV_MAX_ADVISOR_ATTEMPTS` 或 `promote --manual` |
 | `Protected harness files differ ...` | 閘門檔案被改了。Builder 改的就照訊息還原；你自己改的就 `pin` |
-| `<role> CLI exited N` / `timed out` | Codex 本身出錯（額度、網路、登入）。看訊息裡的 `cli.log`，排除後 `resume` |
+| `<role> CLI exited N` / `timed out` | 先檢查 `cli.log` 與 `status`。有未完成的寫入時按上表復原，其餘排除原因後 `resume` |
 
 完整的訊息與處置表見[使用指南第 5 節](docs/HARNESS_GUIDE.md)。
 
 ## 驗證狀態
 
-- **自檢**：`python3 -m unittest discover -s .auto_dev/tests`，52 項，用假 Codex CLI 驗證狀態機、預算、閘門保護、逾時與續跑，不消耗額度。
-- **真實 Codex CLI**：在 macOS 上 UTM VM 內的 Linux、Codex CLI v0.172.0 跑完兩期範例專案；計畫把關、終審（包含一次終審退修與修補）、Stop Hook、`Ctrl+C` 後續跑都已實測。驗收步驟見 [VM 測試指南](docs/HARNESS_VM_TEST_GUIDE.md)。
+- **預發版離線自檢**。`python3 -m unittest discover -s .auto_dev/tests` 使用假 CLI，不消耗額度。
+- **v1.3 歷史實測**：在 macOS 上 UTM VM 內的 Linux、Codex CLI v0.172.0 跑完兩期範例專案；計畫把關、終審（包含一次終審退修與修補）、Stop Hook、`Ctrl+C` 後續跑都已實測。驗收步驟見 [VM 測試指南](docs/HARNESS_VM_TEST_GUIDE.md)。
 - **尚未實測**：大型或非 Python 專案、超過兩期的專案、重複出錯時的 advisor 分診、直接在 macOS 主機上執行。
 
 ## 文件

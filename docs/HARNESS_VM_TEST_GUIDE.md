@@ -1,12 +1,12 @@
-# Codex AutoDev Harness v1.3｜UTM VM 真實 Codex CLI 驗收測試指南
+# Codex AutoDev Harness v1.4.0-dev｜UTM VM 真實 Codex CLI 驗收指南
 
-**目的**：v1.2.2 已在 macOS 上 UTM VM 內的 Linux，搭配真實 Codex CLI 實測成功。v1.2.3 與 v1.3 只用假 CLI 測過。這份指南用 Sample Project（2 期的 Python 待辦清單 CLI）在同一個 VM 環境驗證 v1.3，結果決定能不能把 `dev` 合併進 `master`。
+本預發版目前只用假 CLI 離線驗證。以下以兩期 Python 待辦清單專案記錄真實 CLI 的驗收步驟。
 
-**測試版本**：`caydendevelop/codex-autodev-harness` 的 `master` 分支（v1.3，含 v1.2.3 全部修正）。這份指南已於 2026-12-01 在 UTM VM 用真實 Codex CLI v0.172.0 跑過一次，結果記錄在 `docs/CHANGES-v1.3.md` 第 8 節。
+2026-12-01 的 UTM Linux VM 實測使用 v1.3 和 Codex CLI v0.172.0，歷史結果見 [v1.3 第 8 節](CHANGES-v1.3.md)。
 
-**預估**：約 15–30 分鐘。順利時 11 次 Codex 呼叫（每期 5 次，加 1 次終審），會用到 ChatGPT 訂閱額度；`max_phase_cli_calls` 設為 14，最壞情況每期最多 14 次。
+串行流程若一次通過，預計共 11 次模型呼叫，每期最多 14 次。真實驗收會消耗訂閱額度。
 
-> 下面所有指令都在 VM 內的 Linux 終端機執行。每段指令可以直接複製。
+> 以下在 VM 的 Linux 終端機執行。先確認範例與自檢目錄都是新路徑。已有檔案時另選新目錄，並同步調整後續指令。
 
 ---
 
@@ -40,25 +40,27 @@ codex -c 'forced_login_method="chatgpt"' login status
 ## 1. 離線自檢（不耗額度）
 
 ```bash
-rm -rf ~/tmp/harness-selftest
+mkdir -p ~/tmp
 git clone https://github.com/caydendevelop/codex-autodev-harness ~/tmp/harness-selftest
 ```
+
+切換到要驗收的 v1.4.0-dev 提交，記錄 `git -C ~/tmp/harness-selftest rev-parse HEAD`、CLI 版本及可用的模型。若這份 checkout 仍是 v1.3，先取得預發版再繼續。
 
 ```bash
 cd ~/tmp/harness-selftest && python3 -m unittest discover -s .auto_dev/tests
 ```
 
-**預期**：最後一行 `OK`（不帶 `skipped`），共 52 項（約 1–2 分鐘）。若失敗，先停在這裡，把輸出記下來。
+預期最後一行 `OK`。記錄實際測試數及略過項，失敗時先檢查輸出。
 
 ---
 
 ## 2. 建立 Sample Project
 
-如果之前在同一個路徑跑過，先整個刪掉，避免沿用舊的 state：
+匯出剛才完成自檢的提交，只在全新的範例目錄執行以下步驟。
 
 ```bash
-rm -rf ~/src/sample-todo-autodev && mkdir -p ~/src/sample-todo-autodev
-git -C ~/tmp/harness-selftest archive HEAD | tar -xf - -C ~/src/sample-todo-autodev
+mkdir -p ~/src
+mkdir ~/src/sample-todo-autodev && git -C ~/tmp/harness-selftest archive HEAD | tar -xf - -C ~/src/sample-todo-autodev
 cd ~/src/sample-todo-autodev && git init -b master
 ```
 
@@ -112,16 +114,17 @@ cat << 'EOF' > harness.json
     "planner": {"model": "gpt-6.2-sol", "effort": "medium"},
     "builder": {"model": "gpt-6.2-sol", "effort": "medium"},
     "reviewer": {"model": "gpt-6.2-sol", "effort": "high"},
-    "advisor_plan": {"model": "gpt-6.2-astra", "effort": "high"},
-    "advisor_triage": {"model": "gpt-6.2-astra", "effort": "high"},
-    "advisor_reviewer": {"model": "gpt-6.2-astra", "effort": "medium"},
-    "advisor_final": {"model": "gpt-6.2-astra", "effort": "high"}
+    "advisor_plan": {"model": "gpt-6.3-astra", "effort": "high"},
+    "advisor_triage": {"model": "gpt-6.3-astra", "effort": "high"},
+    "advisor_reviewer": {"model": "gpt-6.3-astra", "effort": "medium"},
+    "advisor_final": {"model": "gpt-6.3-astra", "effort": "high"}
   },
   "budgets": {
     "max_review_rounds": 2,
     "max_verify_failures": 2,
     "max_advisor_attempts": 3,
     "max_phase_cli_calls": 14,
+    "max_phase_tokens": 0,
     "max_hook_blocks": 3,
     "cli_timeout_seconds": 900,
     "test_timeout_seconds": 300,
@@ -145,6 +148,8 @@ cat << 'EOF' > harness.json
 }
 EOF
 ```
+
+**交付前先準備測試。** 在這份全新範例內，把 `tests/phase_01/test_smoke.py` 的佔位測試換成「空資料庫的 `list` 回傳 `[]`」，把 `tests/phase_02/test_smoke.py` 換成「空資料庫的 `summary` 回傳三個零」。以獨立暫存資料庫執行真實 CLI，核對退出碼和 JSON。這兩個範本故意令測試失敗，首次 `run` 前要完成替換。已有專案請先比對檔案，保留現有測試。
 
 ### 2.2 提交基準並開出自動開發分支
 
@@ -179,7 +184,7 @@ python3 -I .auto_dev/orchestrator.py status
 python3 -I .auto_dev/orchestrator.py run
 ```
 
-`status` 應顯示 `"initialized": false` 與 `"harness_version": "1.3.0"`。若出現 `state_problem` 或 `state_for_this_repo_elsewhere`，先執行 `python3 -I .auto_dev/orchestrator.py reset --yes` 再 `run`。
+`status` 應顯示 `"initialized": false` 與 `"harness_version": "1.4.0-dev"`。若狀態屬其他專案，先核對路徑與分支。移動過的專案用 `adopt`，原路徑殘留的舊狀態才用 `reset --yes` 封存。
 
 ### 3.2 終端機 B：設定 `STATE_DIR` 並監看
 
@@ -207,11 +212,12 @@ pgrep -fa "codex exec" || echo "no codex process left"
 cd ~/src/sample-todo-autodev && python3 -I .auto_dev/orchestrator.py status
 ```
 
-**預期**：終端機 A 印出 `Interrupted: child processes were terminated. ...`，沒有殘留的 `codex exec` 行程，`status` 的 `stage` 是 `build`。
+預期終端機 A 顯示中斷，沒有殘留的 `codex exec` 行程。一般 Builder 中斷時 `stage` 為 `build_in_flight`。
 
-然後回到終端機 A 續跑：
+回到終端機 A，檢查改動與新增檔後，選 `recover --retry` 重做，或 `recover --verify` 直接驗證現有成果。`advisor_build_in_flight` 也按這個流程處理。以下示範重做。
 
 ```bash
+python3 -I .auto_dev/orchestrator.py recover --retry
 python3 -I .auto_dev/orchestrator.py resume
 ```
 
@@ -223,13 +229,13 @@ python3 -I .auto_dev/orchestrator.py resume
 
 全部完成後，在終端機 B 逐項執行。每項都寫了**預期結果**；不符的請把輸出記下來。
 
-### 第 1 項：每次呼叫都寫出結果檔
+### 第 1 項：成功呼叫的回覆來源
 
 ```bash
 total=$(ls -d "$STATE_DIR"/p*-*/ | wc -l); missing=0; for d in "$STATE_DIR"/p*-*/; do [ -f "$d/result.txt" ] || { echo "MISSING: $d"; missing=$((missing+1)); }; done; echo "calls=$total missing=$missing"
 ```
 
-**預期**：`missing=0`。若有 MISSING，代表該次呼叫走了「只讀 stdout」的備援路徑；請保留該目錄的 `cli.stdout.log` 與 `cli.stderr.log`，確認 stdout 只有模型的回答。
+逐筆檢查 `MISSING`。中斷的呼叫可能沒有結果檔。成功呼叫優先使用 `result.txt`，缺檔時檢查 JSONL 最後一則 `agent_message` 或舊版純文字備援，確保回覆沒有混入其他事件或 stderr。
 
 ### 第 2 項：`cli.log` 是 v1.2.2 格式
 
@@ -239,7 +245,7 @@ grep -L -- '--- STDERR ---' "$STATE_DIR"/p*-*/cli.log; echo "(above: files WITHO
 
 **預期**：說明行上方沒有列出任何檔案。
 
-### 第 3 項：Stop Hook 只作用於 Builder
+### 第 3 項：Stop Hook 只作用於串行 Builder
 
 ```bash
 ls "$STATE_DIR"/hook-receipts/ 2>/dev/null || echo "NO RECEIPTS"
@@ -250,7 +256,7 @@ for f in "$STATE_DIR"/hook-receipts/stop-*.json; do [ -e "$f" ] || continue; id=
 
 ### 第 4 項：Ctrl+C 能乾淨停止
 
-見 3.3。**預期**：沒有殘留的 `codex exec`、`stage` 為 `build`、`resume` 後能完成。
+見 3.3。預期子行程已結束，`build_in_flight` 完成 `recover` 及 `resume` 後可繼續。
 
 ### 第 5 項（可選）：逾時
 
@@ -317,6 +323,12 @@ cd ~/src/sample-todo-autodev && git status --short
 
 **預期**：若 Codex 在輸出開頭印出 sandbox 設定，這些角色都應是 `read-only`（沒印出就略過這部分，記為「無法從輸出確認」）。`git status` 只出現實作檔（`todo_cli.py`）、測試（`tests/phase_01/`、`tests/phase_02/`）與 `TASKS.md`，沒有其他意外檔案。
 
+### 第 11 項：用量與預發版選用功能
+
+逐期保存 `python3 -I .auto_dev/orchestrator.py status` 的 `usage`。對照本機 `cli.stdout.log` 的 `turn.completed`，確認輸入加輸出等於已知總量，快取計入輸入一次。停用上限或用量未知時，`remaining_tokens` 應為 `null`。另在新範例用 `AUTO_DEV_MAX_PHASE_TOKENS=1` 檢查派工前暫停，單次或整批可超額。用量無法判定時，啟用門檻亦應暫停。
+
+如需驗證並行與佇列，按[使用指南 4.4](HARNESS_GUIDE.md#44-並行實作與專案佇列)另建分片互斥的範例。核對首輪分片沒有 Stop Hook、整合後有驗收、修補串行。確認 `watch --once` 只讀取佇列，`run` 只自動重試可重試的唯讀逾時。未實測的項目標為略過。
+
 ---
 
 ## 5. 成品驗收
@@ -324,11 +336,11 @@ cd ~/src/sample-todo-autodev && git status --short
 ```bash
 cd ~/src/sample-todo-autodev
 .auto_dev/verify.sh 2 --checklist; echo "exit=$?"
-rm -f /tmp/demo-todo.json
-python3 todo_cli.py --db /tmp/demo-todo.json add "Buy coffee"
-python3 todo_cli.py --db /tmp/demo-todo.json add "Ship harness"
-python3 todo_cli.py --db /tmp/demo-todo.json done 1
-python3 todo_cli.py --db /tmp/demo-todo.json summary
+DEMO_DB="$(mktemp -d)/demo-todo.json"
+python3 todo_cli.py --db "$DEMO_DB" add "Buy coffee"
+python3 todo_cli.py --db "$DEMO_DB" add "Ship harness"
+python3 todo_cli.py --db "$DEMO_DB" done 1
+python3 todo_cli.py --db "$DEMO_DB" summary
 ```
 
 ```bash
@@ -351,13 +363,13 @@ diff -rq -x __pycache__ ~/tmp/harness-selftest/.auto_dev .auto_dev; diff -rq -x 
 
 ## 6. 回報結果
 
-把下表填好貼回給我；有「否」的項目，請附上該項指令的輸出。
+請填寫下表。附上相關輸出前先遮蔽帳號、私人路徑、機密資料和模型提示詞。
 
 | 項目 | 結果（是／否／略過） | 備註 |
 | --- | --- | --- |
-| 1. 離線自檢 52 項全過 | | |
+| 1. 離線自檢全過 | | 實測數量、略過項 |
 | 2. 完整跑完，出現 `All configured phases completed.` | | 中途若有 `Paused:`，貼上訊息 |
-| 第 1 項：每次呼叫都有 `result.txt` | | `missing=` |
+| 第 1 項：成功呼叫可取回正確答覆 | | 結果檔與備援次數 |
 | 第 2 項：`cli.log` 都有 `--- STDERR ---` | | |
 | 第 3 項：Stop Hook 收據都屬於 Builder | | 收據張數 |
 | 第 4 項：Ctrl+C 後無殘留、可續跑 | | |
@@ -367,6 +379,8 @@ diff -rq -x __pycache__ ~/tmp/harness-selftest/.auto_dev .auto_dev; diff -rq -x 
 | 第 8 項：終審 JSON 有效，最後 policy 帶 `+advisor-final` | | |
 | 第 9 項：每期呼叫次數 ≤ 14 | | Phase 1／2 的次數 |
 | 第 10 項：唯讀角色無寫入 | | |
+| 第 11 項：用量與門檻 | | 已知總量及未量得的呼叫數 |
+| 選用：並行與佇列 | | 各自列結果 |
 | 5. 成品驗收（`exit=0`、`summary` 正確、閘門無差異） | | |
 
 另外請附上這兩段輸出，方便我判斷問題：
@@ -379,16 +393,16 @@ cd ~/src/sample-todo-autodev && python3 -I .auto_dev/orchestrator.py status
 ls "$STATE_DIR"
 ```
 
-第 1–10 項都符合預期，就代表 v1.3 在實證環境中與真實 Codex CLI 相容，可以把 `dev` 合併進 `master`。
+結果只涵蓋表內實際跑過的功能、版本和平台。發布前另核對未完成項目及合併批准。
 
 ---
 
 ## 附錄 A：執行中更新 harness 後續跑
 
-harness 修正後，不必重建 Sample Project，用新版本覆蓋 harness 檔案後續跑即可，已完成的步驟不會重複付費。
+先停下執行中的工作，核對受信任的更新來源和提交。只更新 harness 檔案，保留現有專案的測試和 `harness.json`。
 
 ```bash
-git -C ~/tmp/harness-selftest pull --ff-only
+git -C ~/tmp/harness-selftest rev-parse HEAD
 ```
 
 ```bash

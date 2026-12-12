@@ -2,6 +2,14 @@
 
 各版本的完整改動報告與審查紀錄見 [`CHANGES-v1.3.md`](CHANGES-v1.3.md)、[`CHANGES-v1.2.3.md`](CHANGES-v1.2.3.md)。
 
+## v1.4.0-dev（預發版）
+
+- 新範本的四個 advisor 採用 `gpt-6.3-astra`，沿用原有 effort。舊設定繼續生效。
+- 驗證分支、HEAD、候選樹及非空清單。一般 Builder 在 `build_in_flight` 中斷後也可用 `recover --retry` 或 `recover --verify`。兩期佔位測試須先換成實際測試。
+- `status.usage` 按角色與模型彙總 token。`budgets.max_phase_tokens` 預設關閉，派工前檢查，單次或整批可超額。
+- 各期可選 2–4 位 Builder 並行首輪實作，合併驗收後串行修補。新增手動專案佇列及唯讀監看。
+- 目前僅用假 CLI 離線測試。下方真實 VM 驗收紀錄屬 v1.3。
+
 ## v1.3
 
 1. **角色重新分工**：`coordinator` 改做調查（不再寫計畫）；新增 `planner` 角色寫計畫，預設與 builder 同模型。

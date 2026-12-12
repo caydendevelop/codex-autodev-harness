@@ -1,32 +1,33 @@
-# Codex AutoDev Harness（v1.3）｜接手使用指南與 Sample Project 實戰測試手冊
+# Codex AutoDev Harness（v1.4.0-dev）｜使用指南與 Sample Project
 
-適用套件：`codex-autodev-harness-v1.3`｜需求環境：macOS 或 Linux、Python 3.9+、Git、官方 Codex CLI（ChatGPT 訂閱登入）
+本預發版適用於 macOS 或 Linux，需 Python 3.9+、Git 及以 ChatGPT 訂閱登入的官方 Codex CLI。新增功能目前僅有離線假 CLI 測試，真實 VM 驗收紀錄屬 v1.3。
 
 ## 1. 這套 Harness 是甚麼
 
-`codex-autodev-harness` 是一套與業務邏輯完全解耦的全自動 Codex CLI 開發框架，可套用到任何語言或專案（Python、Go、TypeScript、Swift、Rust 等）。它把原本散落的提示詞與人工盯場流程收斂成四個元件：
+Harness 依專案設定規劃、實作和驗證各期工作。
 
 | 檔案／目錄 | 職責 |
 | ----- | ----- |
 | `harness.json` | 專案唯一設定檔：定義分支、階段（`phases`）、各期測試指令（`test_cmd`）與測試路徑（`test_paths`）、角色模型、防空轉預算、逾時上限與 `auto_accept_on_green_cap`。 |
 | `.auto_dev/orchestrator.py` | 外層狀態機：管理 `state.json`（存於 repo 外的 `~/.local/state/codex-autodev-harness/<key>/`）、獨佔鎖、Git tree 快照、閘門完整性檢查、隔離驗證、自動勾選 `TASKS.md`、派工、升階與復原指令。 |
 | `.auto_dev/verify.sh` / `verify.py` | 通用驗證器：`--suite-only` 跑單期測試、`--all-suites` 跑所有累積期測試、`--checklist` 同時檢查 `TASKS.md` 與累積測試；也是 `TASKS.md` 解析規則的唯一來源。 |
-| `.codex/hooks.json` / `stop_gate.py` | 內層 Stop Hook：在單次 Builder 會話試圖停止時直接跑 `--suite-only`（有逾時上限），最多阻擋 `max_hook_blocks`（預設 3）次並回傳具體失敗輸出與綁定收據。 |
+| `.codex/hooks.json` / `stop_gate.py` | 內層 Stop Hook：在串行 Builder 會話試圖停止時直接跑 `--suite-only`（有逾時上限），最多阻擋 `max_hook_blocks`（預設 3）次並回傳具體失敗輸出與綁定收據。 |
+| `.auto_dev/queue_runner.py` | 管理明確加入本機佇列的專案，見 4.4。 |
 
-### 角色分工（v1.3）
+### 角色分工（v1.4.0-dev）
 
-v1.3 採用「advisor 只做決策、便宜模型做其餘工作」的分工：最強的模型永遠不寫程式，只在三個時刻出場，而且這三個時刻由 orchestrator 的程式強制觸發，不靠模型自己判斷何時該求助。
+新範本四個 advisor 角色使用 `gpt-6.3-astra`，沿用原有 effort。既有專案繼續使用 `harness.json` 指定的模型。
 
 | 角色（`harness.json` 的 `models` 鍵） | 預設模型 | 做什麼 | 何時 |
 | ----- | ----- | ----- | ----- |
 | `coordinator` | `gpt-6-luna` low | 調查：整理相關檔案、既有介面、測試方式與規格限制，只出筆記，**不寫計畫** | 每期開頭一次 |
 | `planner` | `gpt-6.2-sol` medium | 依調查筆記寫本期實作計畫，唯讀 | 每期開頭一次 |
-| `advisor_plan` | `gpt-6.2-astra` high | **advisor 時刻 1：計畫定案前把關**，核准或附上必須遵守的修正條款 | 每期開頭一次 |
+| `advisor_plan` | `gpt-6.3-astra` high | **advisor 時刻 1：計畫定案前把關**，核准或附上必須遵守的修正條款 | 每期開頭一次 |
 | `builder` | `gpt-6.2-sol` medium | 寫程式與測試（唯一可寫入的角色） | 每次實作或修補 |
 | `reviewer` | `gpt-6.2-sol` **high** | 審查候選，比 builder 多一級推理強度 | 每輪審查 |
-| `advisor_triage` | `gpt-6.2-astra` high | **advisor 時刻 2：重複出錯時**分診並指定修補方向 | 審查退修達上限、Stop Hook 擋滿、或隔離驗證連續失敗 `max_verify_failures` 次 |
-| `advisor_reviewer` | `gpt-6.2-astra` medium | 審查顧問修補後的候選 | 每次顧問修補後 |
-| `advisor_final` | `gpt-6.2-astra` high | **advisor 時刻 3：工作結束前**對整份工作（從起點到最終候選）終審 | 只在最後一期審查通過後一次 |
+| `advisor_triage` | `gpt-6.3-astra` high | **advisor 時刻 2：重複出錯時**分診並指定修補方向 | 審查退修達上限、Stop Hook 擋滿、或隔離驗證連續失敗 `max_verify_failures` 次 |
+| `advisor_reviewer` | `gpt-6.3-astra` medium | 審查顧問修補後的候選 | 每次顧問修補後 |
+| `advisor_final` | `gpt-6.3-astra` high | **advisor 時刻 3：工作結束前**對整份工作（從起點到最終候選）終審 | 最後一期審查通過後，退修完成後重審 |
 
 * `advisor_gates` 可關閉計畫把關（`"plan": false`）或終審（`"final": false`）。關閉屬於擁有人在設定檔中的明確選擇，此時對應的 advisor 時刻就不會發生。
 * 終審不通過時走既有的顧問修補流程（builder 修、`advisor_reviewer` 驗證終審意見是否修完、再終審一次），次數受 `max_advisor_attempts` 限制；用完時暫停，由擁有人決定。
@@ -35,9 +36,14 @@ v1.3 採用「advisor 只做決策、便宜模型做其餘工作」的分工：�
 * **預算**：計畫把關與終審計入 `max_phase_cli_calls`，不計入 `max_advisor_attempts`；後者只限制顧問修補的次數。
 * 舊的 `harness.json` 沒有 `planner`、`advisor_plan`、`advisor_final` 時，分別沿用 `builder`、`advisor_triage`、`advisor_triage` 的設定；沒有 `advisor_gates` 時兩道把關都開啟。
 
-**額度估算**：一切順利時，每期 5 次 CLI 呼叫（調查、計畫、計畫把關、實作、審查），整個工作最後再加 1 次終審；v1.2.3 是每期 3 次。其中 advisor（astra）每期 1 次、全程多 1 次。`max_phase_cli_calls` 也要相應留足：最後一期若終審退修，會再多出約 3 次（修補、advisor 複審、再次終審），範例因此設 14。UTM VM 實測中最後一期用了 10 次（含一次被中斷的呼叫與一次終審退修）。
+**額度估算**：串行且一切順利時，每期 5 次 CLI 呼叫（調查、計畫、計畫把關、實作、審查），整個工作最後再加 1 次終審；v1.2.3 是每期 3 次。其中 advisor（astra）每期 1 次、全程多 1 次。`max_phase_cli_calls` 也要相應留足：最後一期若終審退修，會再多出約 3 次（修補、advisor 複審、再次終審），範例因此設 14。v1.3 的 UTM VM 實測中最後一期用了 10 次（含一次被中斷的呼叫與一次終審退修）。
 
 ### 內建防線
+
+**v1.4.0-dev**
+
+* 在續跑與升階時核對專案分支、HEAD 和受審候選樹。進行中請保留原分支與 HEAD，若候選內容已變，重新驗證與審查。
+* 每期的 `TASKS.md` 區段都要有能解析的核取項。空白清單無法通過驗收。
 
 **v1.3 新增**
 
@@ -51,21 +57,21 @@ v1.3 採用「advisor 只做決策、便宜模型做其餘工作」的分工：�
 * **前期測試與驗收條款警示**：已升階各期的 `test_paths`、規格書，以及 `TASKS.md` 的文字（不含勾選狀態）在本期被改動時，會以 `GATE INTEGRITY WARNINGS` 標示給 Reviewer，並阻擋綠燈達上限自動升階。
 * **單一 `TASKS.md` 解析器**：自動勾選與 `--checklist` 共用同一套規則，巢狀項目不再造成測試全綠卻空轉，`## Hardening`、`## Backlog` 等非 Phase 區段也不再被誤勾（規則見 4.2）。
 * **state 與 repo 綁定**：載入時驗證 state 的 base commit 與 tree 確實存在於此 repo，同路徑重建的 repo 不會再直接印出「全部完成」；並提供 `reset`、`adopt`、`run --fresh`。
-* **可復原，不必手改 `state.json`**：Builder CLI 在顧問修補中途失敗或逾時，直接 `resume` 即可重跑；orchestrator 本身被中斷時用 `recover`。分診 CLI 失敗不消耗顧問次數。
-* **逾時上限**：CLI（`cli_timeout_seconds`，預設 1800 秒）與每次驗證（`test_timeout_seconds`，預設 900 秒）都有上限，逾時會終止整個行程群組；CLI 逾時改為 `Paused`，`cli.log` 會保留且改為即時寫入。
+* **顧問修補復原**。修補中斷時，先看 `status`。寫入結果不明時使用 `recover`，詳見 5.1。分診 CLI 失敗不消耗顧問修補次數。
+* **逾時上限**：CLI（`cli_timeout_seconds`，預設 1800 秒）與每次驗證（`test_timeout_seconds`，預設 900 秒）都有上限，逾時會終止整個行程群組；CLI 逾時改為 `Paused`，即時輸出分別保留在 `cli.stdout.log` 和 `cli.stderr.log`。
 
 **沿用 v1.2 / v1.1**
 
 * **測試全綠自動勾選 `TASKS.md`**：只要外層隔離測試（`--all-suites`）全過，就由 `orchestrator.py` 自動勾選對應 Phase 的核取方塊，Builder 不需要手動打勾。
 * **Stop Hook 只驗 `--suite-only`**：失敗時附帶實際測試錯誤摘要，不會被未勾選文字阻擋。
 * **綠燈達上限自動升階（`auto_accept_on_green_cap`，預設關閉）**：開啟後，當 `advisor_attempt` 達上限、累積隔離測試全綠且沒有閘門警示時，自動補勾 `TASKS.md`、寫入 `auto-accept-on-green-cap` 審計收據並升階；否則嚴格 `Paused`。可用 `AUTO_DEV_AUTO_ACCEPT_ON_GREEN_CAP=1` 臨時開啟（`=0` 臨時關閉）。
-* **雙重預算熔斷**：每次呼叫模型前檢查 `max_advisor_attempts`（預設 `5`）與 `max_phase_cli_calls`（預設 `20`）。
+* **呼叫預算**。每期最多執行 `max_phase_cli_calls` 次 CLI（預設 20），其中顧問修補受 `max_advisor_attempts` 限制（預設 5）。
 * **`r2+` 複審封頂（Delta-Only Re-review）與條款綁定**：第 1 輪凍結阻擋清單（`r1_findings`）並綁定 `blocked_criteria`；第 2 輪起只驗證 `r1` 清單是否修完與有無回歸（閘門警示除外）。
 * **最後全綠基準（`last_green_tree`）**：每次測試全綠即記錄 `refs/codex-harness/<key>/p<N>-last-green`，升階時另記 `p<N>-promoted`；`promote --manual` 供擁有人條件升階。
 
 ## 2. 第一步：零額度離線自檢（不呼叫任何雲端模型）
 
-先在臨時目錄驗證環境與 Harness 本身（全程使用假 Codex CLI，零模型額度消耗）：
+先在新目錄取得要驗收的提交，再執行離線測試。若預設分支尚未包含預發版，請先切換至已核對的 v1.4.0-dev 提交。
 
 ```bash
 mkdir -p ~/tmp/harness-selftest
@@ -75,12 +81,7 @@ bash -n .auto_dev/verify.sh
 python3 -m unittest discover -s .auto_dev/tests -v
 ```
 
-預期 **52 項回歸測試全部 `ok`**，最後一行是 `OK`，約需 1–2 分鐘（其中幾項刻意等待逾時）。涵蓋範圍：
-
-* 沿用的 10 項：兩期升階、紅燈熔斷、CLI 呼叫上限、Stop Hook 有限預算、`promote --manual`、`r2+` Delta-Only、自動勾選、綠燈達上限升階與預設暫停、自相矛盾的 `approve` 拒絕。
-* v1.2.3 新增的 25 項：Builder 改動受保護檔案、`pin`、前期測試警示、在工作區外執行可信副本、`TASKS.md` 解析規則、同路徑殘留 state、repo 搬移與 `adopt`、`recover`、CLI／測試／Stop Hook 逾時、預算預設值、Python 3.9 相容性、Stop Hook 只作用於 Builder、`export-ignore` 無法藏測試、同模板 clone 不誤判搬移、後續 Phase 看到已勾選的 `TASKS.md` 等。
-* v1.3 新增的 8 項：各角色的模型與 sandbox、計畫把關的修正條款會傳給 Builder、關閉把關、舊設定沿用既有角色、規劃步驟暫停後不重複付費、連續驗證失敗升級給 advisor、終審退修走顧問修補、終審退修但顧問次數用完時暫停。
-* v1.3 發布前補強的 9 項：綠燈達上限自動升階也要通過終審、終審意見在續跑後仍交給 advisor reviewer、終審暫停後工作樹被改會重新驗證、新角色設定在啟動時驗證、v1.2.3 設定與 state 可直接續跑、CLI 結果檔缺少時只讀 stdout、所有輸出 schema 符合嚴格模式等。
+預期最後一行是 `OK`。記錄實際測試數和略過項。離線測試涵蓋角色、預算、驗收、故障復原及舊設定相容性。
 
 ## 3. 第二步：用 Sample Project 做端對端實戰測試
 
@@ -88,12 +89,11 @@ python3 -m unittest discover -s .auto_dev/tests -v
 
 ### 3.1 建立 Sample Project 並初始化 Git
 
-`master` 只放乾淨基準，自動開發在 `feat/auto-dev` 進行（與 `harness.json` 的 `branch` 一致）：
+使用新目錄，避免覆寫舊專案。`master` 放乾淨基準，開發在 `feat/auto-dev` 進行。下例沿用第 2 節的來源，匯出前請確認已在要驗收的 v1.4.0-dev 提交。
 
 ```bash
-mkdir -p ~/src/sample-todo-autodev
-git clone https://github.com/caydendevelop/codex-autodev-harness ~/tmp/harness-src
-git -C ~/tmp/harness-src archive HEAD | tar -xf - -C ~/src/sample-todo-autodev
+mkdir -p ~/src
+mkdir ~/src/sample-todo-autodev && git -C ~/tmp/harness-selftest archive HEAD | tar -xf - -C ~/src/sample-todo-autodev
 cd ~/src/sample-todo-autodev
 git init -b master
 ```
@@ -146,16 +146,17 @@ cat << 'EOF' > harness.json
     "planner": {"model": "gpt-6.2-sol", "effort": "medium"},
     "builder": {"model": "gpt-6.2-sol", "effort": "medium"},
     "reviewer": {"model": "gpt-6.2-sol", "effort": "high"},
-    "advisor_plan": {"model": "gpt-6.2-astra", "effort": "high"},
-    "advisor_triage": {"model": "gpt-6.2-astra", "effort": "high"},
-    "advisor_reviewer": {"model": "gpt-6.2-astra", "effort": "medium"},
-    "advisor_final": {"model": "gpt-6.2-astra", "effort": "high"}
+    "advisor_plan": {"model": "gpt-6.3-astra", "effort": "high"},
+    "advisor_triage": {"model": "gpt-6.3-astra", "effort": "high"},
+    "advisor_reviewer": {"model": "gpt-6.3-astra", "effort": "medium"},
+    "advisor_final": {"model": "gpt-6.3-astra", "effort": "high"}
   },
   "budgets": {
     "max_review_rounds": 2,
     "max_verify_failures": 2,
     "max_advisor_attempts": 3,
     "max_phase_cli_calls": 14,
+    "max_phase_tokens": 0,
     "max_hook_blocks": 3,
     "cli_timeout_seconds": 900,
     "test_timeout_seconds": 300,
@@ -179,6 +180,8 @@ cat << 'EOF' > harness.json
 }
 EOF
 ```
+
+**交付前先準備測試。** 在這份全新範例內，把 `tests/phase_01/test_smoke.py` 的佔位測試換成「空資料庫的 `list` 回傳 `[]`」，把 `tests/phase_02/test_smoke.py` 換成「空資料庫的 `summary` 回傳三個零」。以獨立暫存資料庫執行真實 CLI，核對退出碼和 JSON。這兩個範本故意令測試失敗，首次 `run` 前要完成替換。已有專案請先比對檔案，保留現有測試。
 
 `harness.json` 一定要在**第一次 `run` 之前**寫好並提交：首次 `run` 會把它連同 `.auto_dev/`、`.codex/` 釘選為受保護基準，之後再改就必須 `pin`（見 5）。
 
@@ -305,6 +308,29 @@ Harness 不會 commit，成果都留在 `feat/auto-dev` 的工作樹。正式提
 * **設定先定案再啟動**：首次 `run` 時釘選的基準包含 `harness.json`、`.auto_dev/`、`.codex/`。調整預算優先用環境變數（見 5.2），不需要 `pin`。
 * **需要更強隔離時**：repo 內的 `.auto_dev/orchestrator.py` 本身位於 Builder 可寫的工作區。可把 `.auto_dev/` 複製到工作區外，在 repo 根目錄執行 `python3 -I /可信路徑/.auto_dev/orchestrator.py run`。這份副本不受 Builder 影響；repo 內的 `.auto_dev/` 仍會與基準比對，所以副本請保持與 repo 內相同的版本。
 
+### 4.4 並行實作與專案佇列
+
+預設每期由一位 Builder 實作。互相獨立的工作可在該期物件加入以下 `builders` 欄位。
+
+```json
+{"builders": [
+  {"id": "core", "task": "實作資料層及其測試", "paths": ["src/core", "tests/phase_01/test_core.py"]},
+  {"id": "cli", "task": "實作指令介面及其測試", "paths": ["src/cli", "tests/phase_01/test_cli.py"]}
+]}
+```
+
+每批 2–4 位，各用唯一 ID 和互不重疊的 repo 相對路徑。不得用 glob、父子重疊路徑、規格、任務清單、閘門檔或前期測試路徑。首輪各自使用獨立工作樹，仍共享 Git refs。每個分片各佔一次 CLI 呼叫，分片不啟用 Stop Hook。合併結果由外層統一驗收與審查，後續修補串行。若失敗，核對該次 `manifest.json` 及主工作樹再決定復原方式。
+
+本機佇列只處理主動加入的專案。從可信的 harness 目錄執行，`REPO` 為已設定開發分支的專案 Git 根目錄。下列 `watch` 預設持續顯示狀態，`--once` 只取一次。
+
+```text
+python3 -I .auto_dev/queue_runner.py enqueue "$REPO"
+python3 -I .auto_dev/queue_runner.py run --retries 1
+python3 -I .auto_dev/queue_runner.py watch --once
+```
+
+`run` 依序處理啟動時已排隊的工作，預設只對標為可重試的唯讀角色逾時多試一次。`attention` 或意外中止的 `running` 需要查閱該專案的 `status` 和紀錄。`watch` 只讀取狀態。此工具在前景執行，沒有常駐服務或排程器。核對已完成或中斷的紀錄並確認相關程序均已結束後，才可用 `python3 -I .auto_dev/queue_runner.py archive JOB_ID` 封存佇列收據。封存不會重設專案狀態或自動重派。
+
 ## 5. 日常維運、熔斷恢復與故障排除
 
 ### 5.1 狀況訊息與處置
@@ -314,16 +340,17 @@ Harness 不會 commit，成果都留在 `feat/auto-dev` 的工作樹。正式提
 | `Paused: Reached max advisor attempts (N)` | 該 Phase 顧問退修達上限，且測試未全綠、`auto_accept_on_green_cap` 關閉，或有閘門警示（會先印出 `Not auto-accepting Phase N`）。 | 先跑 `.auto_dev/verify.sh <phase> --suite-only`，並查看 `$STATE_DIR/p<phase>-advisor-triage-*.json`；確認方向後用 `AUTO_DEV_MAX_ADVISOR_ATTEMPTS=8 python3 -I .auto_dev/orchestrator.py resume` 多給 3 輪。 |
 | `Paused: Reached max CLI calls (N)` | 該 Phase 總模型呼叫數達上限。 | 檢查 `$STATE_DIR` 最新審核收據確認沒有無意義重審；確認有進展再用 `AUTO_DEV_MAX_PHASE_CLI_CALLS=30 python3 -I .auto_dev/orchestrator.py resume` 續跑。 |
 | `Paused: Protected harness files differ from the pinned baseline` | `harness.json`、`.auto_dev/` 或 `.codex/` 與基準不同；訊息會列出每個檔案（`A` 新增、`M` 修改、`D` 刪除）。 | **Builder 改的**：刪除 `A` 的檔案，其餘照訊息執行 `git restore --source=<baseline> --worktree -- <path>`，再 `resume`。**你自己改的**：`python3 -I .auto_dev/orchestrator.py pin "原因"` 接受新版本，再 `resume`。 |
-| `Paused: <role> CLI exited N` | Codex CLI 非零退出（額度、網路、登入等）。 | 查看訊息中的 `cli.log`，排除原因後直接 `resume`；顧問修補中途失敗也會自動重跑同一次修補。 |
-| `Paused: <role> CLI timed out after Ns` | 超過 `cli_timeout_seconds`，整個行程群組已終止。 | 查看 `cli.log` 判斷是卡住還是單純太慢；後者用 `AUTO_DEV_CLI_TIMEOUT=3600 python3 -I .auto_dev/orchestrator.py resume`。 |
+| `<role> CLI exited N` | CLI 非零退出。 | 查 `cli.log` 及 `status`。有未完成寫入時先照下方復原，其餘修正後 `resume`。 |
+| `<role> CLI timed out after Ns` | 超過 `cli_timeout_seconds`。 | 檢查行程及 `status`，先處理未完成的寫入，再視需要調整 `AUTO_DEV_CLI_TIMEOUT`。 |
 | 審查回饋或 `feedback` 出現 `Verification timed out after Ns` | 單次驗證超過 `test_timeout_seconds`，視為驗證失敗並回饋給 Builder。 | 測試本身卡住要修測試；只是需要更久則用 `AUTO_DEV_TEST_TIMEOUT=1800` 續跑（改 `harness.json` 需要 `pin`）。 |
-| `Paused: Advisor repair outcome unknown` | orchestrator 本身在顧問修補中途被中斷（`Ctrl+C`、當機、斷電）。 | 先跑 `.auto_dev/verify.sh <phase> --all-suites` 看工作樹狀態。要重跑修補：`recover --retry`；要把目前工作樹當成修補結果直接驗證審查：`recover --verify`；之後 `resume`。 |
+| `build_in_flight` 或 `advisor_build_in_flight` | Builder 寫入結果待確認。 | 先檢查 `git diff`、新增檔及測試。用 `recover --retry` 重做，或 `recover --verify` 驗證目前工作樹，之後 `resume`。 |
+| `Reached max phase tokens` 或用量不完整 | 本期達到門檻或有未量得的呼叫。 | 查看 `status` 的 `usage` 及該次 CLI 紀錄。用量未知時調高上限仍會暫停。 |
 | `Paused: Final advisor review requested changes, but the advisor attempts … are used up` | 終審要求修改，但最後一期的顧問次數已用完。 | 查看 `$STATE_DIR/final-review-*.json` 的意見。同意就用 `AUTO_DEV_MAX_ADVISOR_ATTEMPTS=<更大的數字> python3 -I .auto_dev/orchestrator.py resume` 讓 advisor 分診修補；判斷不需要修就用 `promote --manual` 接受。 |
 | `Phase N: isolated verification failed 2 times in a row; handing off to the advisor.` | 隔離驗證連續失敗達 `max_verify_failures`，轉交 advisor 分診（不是錯誤）。 | 無須處理；若想多給 Builder 幾次自行修正的機會，調高 `AUTO_DEV_MAX_VERIFY_FAILURES`（`0` 為停用）。 |
 | `Paused: Advisor stopped: …` | 顧問分診判定應停止（例如規格矛盾）。 | 修正規格或 `TASKS.md` 後用 `recover --retry` 重新分診，或用 `promote --manual` 接受本期。 |
 | `Error: State … does not belong to this repository` | 此路徑留有另一個 repo 的 state（例如刪掉重建）。 | `python3 -I .auto_dev/orchestrator.py reset --yes`，舊 state 會封存到 `$STATE_DIR/archive/<時間>/`，不會刪除。 |
 | `Error: No state exists for this path, but … holds state for this repository` | repo 搬移或改名，state 仍記在舊路徑下。 | 要接續：`python3 -I .auto_dev/orchestrator.py adopt <訊息中的 state_dir>`；要另起一輪：`run --fresh`。 |
-| `Interrupted: child processes were terminated` | 你按了 `Ctrl+C` 或送出終止信號，所有子行程已一併終止。 | 先看 `status`；一般情況直接 `resume`，若停在 `advisor_build_in_flight` 照上面處理。 |
+| `Interrupted: child processes were terminated` | 你按了 `Ctrl+C` 或送出終止信號，所有子行程已一併終止。 | 先看 `status`；一般情況直接 `resume`，若停在 `build_in_flight` 或 `advisor_build_in_flight` 照上面處理。 |
 | 某輪修補把原本會過的舊測試改壞 | 後續修改引入回歸。 | 用 `status` 的 `last_green_tree` 執行 `git diff <last_green_tree>` 對照，或還原至 `refs/codex-harness/<key>/p<phase>-last-green`（前一期升階時的樹在 `p<phase>-promoted`）。 |
 | 離線測試全過、僅剩非關鍵意見想先升階 | 擁有人決定以條件批准進入下階段。 | `python3 -I .auto_dev/orchestrator.py promote --manual "原因說明"`：自動跑累積測試、補勾 `TASKS.md`、寫入審計收據並推進至下一 Phase；有閘門警示會印出但不阻擋。執行中的 `run` 持有鎖時會拒絕。 |
 
@@ -337,6 +364,7 @@ Harness 不會 commit，成果都留在 `feat/auto-dev` 的工作樹。正式提
 | ----- | ----- | ----- |
 | `AUTO_DEV_MAX_ADVISOR_ATTEMPTS` | `max_advisor_attempts` | 5 |
 | `AUTO_DEV_MAX_PHASE_CLI_CALLS` | `max_phase_cli_calls` | 20 |
+| `AUTO_DEV_MAX_PHASE_TOKENS` | `max_phase_tokens`（`0` 停用） | 0 |
 | `AUTO_DEV_MAX_REVIEW_ROUNDS` | `max_review_rounds` | 2 |
 | `AUTO_DEV_MAX_VERIFY_FAILURES` | `max_verify_failures`（`0` 停用） | 2 |
 | `AUTO_DEV_MAX_HOOK_BLOCKS` | `max_hook_blocks` | 3 |
@@ -345,6 +373,10 @@ Harness 不會 commit，成果都留在 `feat/auto-dev` 的工作樹。正式提
 | `AUTO_DEV_AUTO_ACCEPT_ON_GREEN_CAP` | `auto_accept_on_green_cap`（`1` 開、`0` 關） | 關 |
 | `CODEX_HARNESS_STATE_ROOT` | state 根目錄 | `~/.local/state/codex-autodev-harness` |
 | `CODEX_CLI_BIN` | Codex CLI 執行檔 | `codex` |
+
+`status` 的 `usage` 顯示本期按角色、模型統計的輸入、輸出及快取。`total_tokens` 為已知 input 與 output 之和，快取命中是 input 的一部分。`unknown_calls` 包括欠缺用量的舊呼叫。`remaining_tokens` 在停用或用量不明時為 `null`。啟用門檻後，每次呼叫或並行批次開始前核對，達標或總量未知會暫停。已派出的單次或整批工作可超額。
+
+升級到 v1.4.0-dev 時先核對變更，保留專案自己的測試、模型與設定。進行中的專案沿用既有 `pin` 流程，舊呼叫缺失的用量會留作未知。下列 5.3、5.4 為歷史升級步驟。
 
 ### 5.3 從 v1.2.3 升級到 v1.3
 
@@ -368,18 +400,18 @@ Harness 不會 commit，成果都留在 `feat/auto-dev` 的工作樹。正式提
 
 * 當期測試仍由 Builder 撰寫，覆蓋是否足夠只由 Reviewer 判斷；`test_paths` 只保護已升階各期的測試。
 * repo 內的 `orchestrator.py` 位於 Builder 可寫範圍：執行中的 orchestrator 會在每次 Builder 結束後立刻偵測改動，但若偵測到後未還原就重新啟動，跑的就是被改過的程式。需要時改用 4.3 的工作區外可信副本。
-* 實證過的組合是 v1.2.2 + 真實 Codex CLI，在 macOS 上 UTM VM 內的 Linux 執行。v1.2.3 起只用假 CLI 驗證過（Linux），與真實 CLI 的互動請依 5.7 驗收；直接在 macOS 主機上執行則從未驗證。
+* v1.3 曾在 macOS 上的 UTM Linux VM 用 Codex CLI v0.172.0 跑完兩期範例。v1.4.0-dev、直接在 macOS 宿主執行及大型專案仍待實測。
 
 ### 5.7 真實 Codex CLI 驗收清單
 
 逐步操作、可直接複製的檢查指令與結果回報表見 [`HARNESS_VM_TEST_GUIDE.md`](HARNESS_VM_TEST_GUIDE.md)。
 
-v1.2.2 已在 macOS 上 UTM VM 內的 Linux，搭配真實 Codex CLI 實測成功，這是目前唯一實證過的組合。v1.2.3 之後的版本只用假 CLI 測過，第一次在 VM 跑 Sample Project 時請逐項確認：
+請在預發版的確切提交上完整驗收，另外記錄模型、CLI 版本和用量欄位。
 
-1. **每次呼叫都有寫出結果檔**：`$STATE_DIR/p*-*/result.txt` 對每個角色的呼叫都存在。如果某些呼叫沒有，代表走了「改讀 stdout」的備援路徑；請檢查該次的 `cli.stdout.log` 是否只有模型的回答。
+1. **結果**。成功呼叫優先讀取 `result.txt`，缺檔時從 JSONL 的最後一則 `agent_message` 取答覆，舊 CLI 的純文字輸出仍可用。核對計畫沒有混入事件或 stderr。
 2. **`cli.log` 格式與 v1.2.2 相同**：stdout、`--- STDERR ---`、stderr。
-3. **Stop Hook 只作用於 Builder**：`$STATE_DIR/hook-receipts/stop-*.json` 的 run id 只對應 Builder 的呼叫（16 個字元的 id），唯讀角色沒有收據，也沒有被阻擋。
-4. **Ctrl+C 能乾淨停止**：在 CLI 呼叫進行中按 `Ctrl+C`，`codex` 行程會結束（`ps` 看不到殘留），`status` 正常，之後 `resume` 能接著跑。
+3. **Stop Hook 只作用於串行 Builder**：`$STATE_DIR/hook-receipts/stop-*.json` 的 run id 只對應 Builder 的呼叫（16 個字元的 id），唯讀角色沒有收據，也沒有被阻擋。
+4. **中斷與復原**。`Ctrl+C` 後檢查子行程及 `status`。寫入中斷依 5.1 選擇 `recover` 再續跑。
 5. **逾時**：可選。用 `AUTO_DEV_CLI_TIMEOUT=60` 跑一次，確認逾時後是 `Paused: … timed out`，且沒有殘留的 `codex` 行程。
 6. **隔離驗證**：`--all-suites` 在臨時目錄中能找到並執行所有測試（輸出中的測試數量與在 repo 內直接跑一致）。
 
