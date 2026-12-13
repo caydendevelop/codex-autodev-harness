@@ -28,27 +28,32 @@
       "effort": "high"
     },
     "advisor_plan": {
-      "model": "gpt-6.2-astra",
+      "model": "gpt-6.3-astra",
       "effort": "high"
     },
     "advisor_triage": {
-      "model": "gpt-6.2-astra",
+      "model": "gpt-6.3-astra",
       "effort": "high"
     },
     "advisor_reviewer": {
-      "model": "gpt-6.2-astra",
+      "model": "gpt-6.3-astra",
       "effort": "medium"
     },
     "advisor_final": {
-      "model": "gpt-6.2-astra",
+      "model": "gpt-6.3-astra",
       "effort": "high"
     }
+  },
+  "routing": {
+    "enabled": true,
+    "high_risk_paths": []
   },
   "budgets": {
     "max_review_rounds": 2,
     "max_verify_failures": 2,
     "max_advisor_attempts": 5,
     "max_phase_cli_calls": 20,
+    "max_phase_tokens": 0,
     "max_hook_blocks": 3,
     "cli_timeout_seconds": 1800,
     "test_timeout_seconds": 900,
