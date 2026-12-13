@@ -2,6 +2,11 @@
 
 開發分支為 `codex/astra-6-3-harness`，基準為 [v1.4 預發版 02a1790](https://github.com/caydendevelop/codex-autodev-harness/commit/02a1790becee6c2df0cf06ac7037a075d46cfa0d)。本次只改 Harness 範本。既有專案需要自行整合才會生效。
 
+## Codex CLI 0.177.3 實機驗收修正
+
+- 執行 `codex exec --json` 時明確傳入 `-c 'approval_policy="never"'`，避免非互動模式因無法要求核准而拒絕工具呼叫。
+- 明示 `task_type=docs` 時，單靠 `ARCHITECTURE.md` 檔名不會讓文件編輯從 Sol 升級到 Astra。任務內容若另有架構設計或高風險訊號，仍會升級。
+
 ## 先看派工
 
 在可信的 Harness 根目錄或已匯入範本的專案內執行下列指令。第一行預覽各期的初始派工，不會呼叫模型。第二行列出實際工作狀態。

@@ -87,6 +87,14 @@ class RoutingTests(unittest.TestCase):
         for flags in ({"reviews": 2}, {"verify_failures": 2}, {"stage": "advisor_build_in_flight"}):
             self.assertEqual(self.pick(route, **flags), ("advisor_triage", "xhigh"))
 
+    def test_docs_filename_preserves_explicit_risk_signals(self):
+        self.phase.update(task_type="docs", doc_paths=["docs/ARCHITECTURE.md"])
+        for topic, expected in [("atomic storage", "docs"), ("architecture", "architecture"),
+                                ("transactions", "data_integrity"), ("login", "high_risk")]:
+            task = f"Document {topic} in `docs/ARCHITECTURE.md`"
+            route = routing.classify(self.phase, task, "", [])
+            self.assertEqual(route["task_type"], expected)
+
     def test_docs_require_isolated_literal_markdown_paths(self):
         self.phase.update(task_type="docs", doc_paths=["docs/README.md"])
         settings = {"enabled": True, "high_risk_paths": ["src/ledger/"]}

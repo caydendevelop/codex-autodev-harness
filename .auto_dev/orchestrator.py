@@ -830,7 +830,7 @@ class Harness:
         stdout_file = run_dir / "cli.stdout.log"
         stderr_file = run_dir / "cli.stderr.log"
 
-        cmd = [*shlex.split(self.codex_bin), "exec", "--json"]
+        cmd = [*shlex.split(self.codex_bin), "exec", "--json", "-c", 'approval_policy="never"']
         forced = self.cfg.get("auth", {}).get("forced_login_method")
         if forced:
             cmd += ["-c", f'forced_login_method="{forced}"']

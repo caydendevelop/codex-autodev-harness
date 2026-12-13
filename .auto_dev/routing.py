@@ -101,7 +101,11 @@ def classify(phase, tasks, spec, roots, changed=()):
         (root for root in roots if re.search(
             r"(?<![\w./-])(?:\./)?" + re.escape(unicodedata.normalize("NFC", root).casefold().rstrip("/"))
             + r"(?=/|[^\w.-]|$|\.(?:\s|$))", prose, re.ASCII)), None)
-    inferred = detect("\n".join([prose, *paths]))
+    evidence = "\n".join([prose, *paths])
+    if declared == "docs":
+        # The conventional filename alone does not request architectural design.
+        evidence = re.sub(r"\barchitecture\.md\b", "", evidence, flags=re.I)
+    inferred = detect(evidence)
     if phase.get("builders") and inferred == "bugfix" and phase_hint != "bugfix":
         # A local fix raises only the owning partition. Expert or high-risk work raises all.
         inferred = phase_hint

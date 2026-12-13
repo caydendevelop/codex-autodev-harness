@@ -1461,7 +1461,10 @@ class HarnessRegressionTests(unittest.TestCase):
             res = self._run_orch(repo, fake, root, "run", extra_env=env)
             self.assertEqual(res.returncode, 2)
             self.assertIn("Reached max phase tokens", res.stdout)
-            self.assertTrue(all("--json" in call["args"] for call in self._calls(root)))
+            for call in self._calls(root):
+                args = call["args"]
+                self.assertIn("--json", args)
+                self.assertIn(("-c", 'approval_policy="never"'), list(zip(args, args[1:])))
             totals = json.loads(self._run_orch(repo, fake, root, "status", extra_env=env).stdout)["usage"]
             self.assertEqual((totals["total_tokens"], totals["cached_input_tokens"], totals["remaining_tokens"]),
                              (30, 12, 0))
