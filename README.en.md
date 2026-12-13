@@ -4,7 +4,7 @@
 
 An outer harness that drives the official **Codex CLI** through fully automated development. You write a spec (`docs/SPEC.md`) and a phased task list (`TASKS.md`); the harness then plans, builds, tests, reviews and promotes one phase after another until everything is done. It is language-agnostic: Python, Go, TypeScript, Swift and Rust all work, as long as each phase's tests run with a single command.
 
-**v1.5.0 (2026-12-13).** New projects use `routing` to select models by task, risk and results. Projects that omit `routing` or set `"enabled": false` keep their fixed role assignments.
+**v1.5.0 (2026-12-13).** The template routes work across 10 roles based on task, risk and results. Four read-only advisors use GPT-6.3 Astra. Projects that omit `routing` or set `"enabled": false` keep their fixed role assignments.
 
 | Role | Typical assignment in the new template | What it does |
 | --- | --- | --- |
@@ -14,9 +14,14 @@ An outer harness that drives the official **Codex CLI** through fully automated 
 | `planner` | `gpt-6.2-sol` medium or Astra for high risk | Writes the implementation plan for the phase |
 | `builder` | Sol or Astra | Implements changes and repairs. **Only this model role has workspace write access** |
 | `reviewer` | `gpt-6.2-sol` high | Reviews each phase's result |
-| `advisor_*` | `gpt-6.3-astra` | Gates plans, triages failures, reviews repairs and makes the final assessment. Repair review uses medium effort, the other three use high |
+| `advisor_plan` | `gpt-6.3-astra` high | Checks the plan before implementation |
+| `advisor_triage` | `gpt-6.3-astra` high | Triages failures and proposes repairs |
+| `advisor_reviewer` | `gpt-6.3-astra` medium | Reviews advisor-directed repairs |
+| `advisor_final` | `gpt-6.3-astra` high | Reviews the entire project before completion |
 
-The template uses Sol medium for typical features and first-pass low-risk documentation edits. Sol high handles ordinary bug fixes and the first revision. For documentation, set `task_type` to `docs` and list the Markdown files under `doc_paths`. Astra xhigh handles high-risk work and repeated failures. Luna’s investigation, research and log summaries remain read-only.
+The template uses Sol medium for typical features and first-pass low-risk documentation edits. Sol high handles ordinary bug fixes and the first revision. Astra xhigh handles high-risk work and repeated failures. Luna’s investigation, research and log summaries remain read-only.
+
+For `task_type=docs`, list each permitted Markdown file in `doc_paths`. Both edits and repairs run in an isolated Git worktree. The filename `ARCHITECTURE.md` alone does not trigger Astra. Design work or high-risk content can still trigger escalation.
 
 **Sol is the minimum for every builder**, including parallel workers, retries and legacy fixed assignments. Dynamic routing checks `models.builder`, `models.advisor_plan` and `models.advisor_triage`. Fixed mode checks only `models.builder`. Both `routes` and the pre-run check reject Luna, Terra and unknown model families for these settings. The harness never silently substitutes or downgrades a model.
 
@@ -26,24 +31,24 @@ Other safeguards:
 
 - **The harness verifies tests itself**: every candidate runs all accumulated test suites in an isolated temporary checkout. A model saying "tests pass" is never taken at its word.
 - **Gate files are protected**: if `harness.json`, `.auto_dev/` or `.codex/` changes, the run pauses, so the builder cannot pass by rewriting the test command.
+- **Parallel builds.** Set `builders` to split the first pass into 2–4 shards with disjoint paths, each in its own Git worktree.
+- **JSONL usage tracking.** `status` groups token counts from `turn.completed` events by role and model.
 - **Budgets.** Each phase has limits on CLI calls and repairs, plus an optional token threshold.
 - **Recovery.** State lives outside the repository. The harness checks the branch and HEAD on resume and checks the candidate tree before promotion. Each phase needs at least one valid checklist item.
 
 ## Requirements
 
 - macOS or Linux, Python 3.9+, Git
-- The official [Codex CLI](https://github.com/openai/codex), signed in with a ChatGPT subscription
-
-> v1.3 passed a real Codex CLI v0.172.0 run on Linux in a UTM VM. This release has only been tested offline with a fake CLI.
+- Official [Codex CLI](https://github.com/openai/codex) 0.177.3+ (required for `gpt-6.3-astra`), signed in with a ChatGPT subscription
 
 ## Quick start
 
 ### 1. Create your project
 
-Use a fresh directory. If the default branch still has an older version, check out the reviewed v1.5.0 commit after cloning and before exporting.
+Use a fresh directory and export the `v1.5.0` release tag.
 
 ```bash
-git clone --branch codex/astra-6-3-harness https://github.com/caydendevelop/codex-autodev-harness ~/tmp/codex-autodev-harness
+git clone --branch v1.5.0 https://github.com/caydendevelop/codex-autodev-harness ~/tmp/codex-autodev-harness
 mkdir -p ~/src
 mkdir ~/src/my-project && git -C ~/tmp/codex-autodev-harness archive HEAD | tar -xf - -C ~/src/my-project
 cd ~/src/my-project && git init -b master
@@ -86,11 +91,13 @@ unset OPENAI_API_KEY CODEX_API_KEY
 codex -c 'forced_login_method="chatgpt"' login
 ```
 
+In each new project, review `.codex/hooks.json`, then run this from the project root to enable the Stop Hook.
+
 ```bash
-codex -c 'forced_login_method="chatgpt"'
+codex exec --trust
 ```
 
-Inside Codex, trust the working directory, run `/hooks` to trust `.codex/hooks.json`, then `/exit`. Before a builder in the main worktree stops, the Stop Hook runs the phase tests and requests fixes if they fail.
+The hook runs phase tests before a main-worktree builder stops and requests fixes on failure. Parallel shards and isolated docs edits skip it.
 
 ### 5. Start
 
@@ -153,12 +160,14 @@ AUTO_DEV_MAX_PHASE_CLI_CALLS=30 AUTO_DEV_MAX_ADVISOR_ATTEMPTS=8 python3 -I .auto
 
 The `usage` field in `status` groups this phase’s input, output and cached tokens by role and model. `budgets.max_phase_tokens` defaults to `0` (off). Override it with `AUTO_DEV_MAX_PHASE_TOKENS`. Checks run before dispatch. One call or a whole batch can overshoot the threshold. Missing usage pauses dispatch when the limit is on. `remaining_tokens` is `null` when usage is unknown or the limit is off.
 
-An optional phase `builders` list assigns disjoint paths to 2–4 parallel builders on the first pass. Their worktrees share Git refs. The Stop Hook is disabled for these workers. The harness verifies the combined tree and runs repairs serially. Use `.auto_dev/queue_runner.py` to queue projects manually. See the [guide](docs/HARNESS_GUIDE.md#44-並行實作與專案佇列).
+Parallel worktrees share Git refs. The Stop Hook is disabled for these workers. The harness verifies the combined tree and runs repairs serially. Use `.auto_dev/queue_runner.py` to queue projects manually. See the [guide](docs/HARNESS_GUIDE.md#44-並行實作與專案佇列).
 
 ## When it pauses
 
 | Message | What to do |
 | --- | --- |
+| Astra unavailable or tools refused in non-interactive runs | Check `codex --version` (0.177.3+) and model access. The v1.5.0 `orchestrator.py` automatically passes `-c 'approval_policy="never"'` to `codex exec --json`. Check for an older project copy. |
+| Missing Stop Hook receipts for a main-worktree builder | Run `codex exec --trust` from the project root and check `/hooks` in Codex |
 | `Reached max CLI calls (N)` | The phase's call budget is used up. Check the latest review receipt for progress, then raise `AUTO_DEV_MAX_PHASE_CLI_CALLS` and `resume` |
 | `Reached max advisor attempts (N)` | Repair attempts are used up. Run `.auto_dev/verify.sh <phase> --suite-only` to see the tests, then raise `AUTO_DEV_MAX_ADVISOR_ATTEMPTS` or use `promote --manual` |
 | `Protected harness files differ ...` | A gate file changed. If the builder changed it, restore it as the message says; if you did, `pin` it |
@@ -166,9 +175,8 @@ An optional phase `builders` list assigns disjoint paths to 2–4 parallel build
 
 ## Validation status
 
-- **Offline tests.** `python3 -m unittest discover -s .auto_dev/tests` uses a fake Codex CLI and consumes no model quota.
-- **v1.3 real CLI validation.** The two-phase sample project ran to completion with Codex CLI v0.172.0 on Linux in a UTM VM. The plan gate, the final review (including one rejection and repair), the Stop Hook, and resuming after `Ctrl+C` were all exercised. The acceptance steps are in the [VM test guide](docs/HARNESS_VM_TEST_GUIDE.md).
-- **Not yet exercised**: large or non-Python projects, projects with more than two phases, the advisor's repeated-failure triage, and running directly on a macOS host.
+- **[Live VM acceptance, 2026-12-13](docs/CHANGES-v1.5.md#live-vm-acceptance-2026-12-13).** On Ubuntu 24.04.5 ARM64 with Codex CLI 0.177.3, v1.5.0 completed the four-phase *漂流島 Online* MMORPG prototype using Go, SQLite and HTML5 Canvas in 90 minutes. The 38 calls used 31.47M tokens with a 94.3% prompt cache hit rate. All 8/8 Go packages passed `go test -race ./...`, and the dual-client browser playtest passed.
+- **Offline checks.** 146/146 passed with a fake CLI. Run `python3 -IB -m unittest discover -s .auto_dev/tests -v` without consuming model quota.
 
 ## Documentation
 
@@ -176,7 +184,7 @@ The detailed documents are written in Traditional Chinese:
 
 - [Guide](docs/HARNESS_GUIDE.md): full configuration, sample project, operations and troubleshooting
 - [VM test guide](docs/HARNESS_VM_TEST_GUIDE.md): acceptance steps against the real Codex CLI
-- [Changelog](docs/CHANGELOG.md) and the full change reports for [v1.3](docs/CHANGES-v1.3.md) and [v1.2.3](docs/CHANGES-v1.2.3.md)
+- [Changelog](docs/CHANGELOG.md) and the full change reports for [v1.5](docs/CHANGES-v1.5.md), [v1.3](docs/CHANGES-v1.3.md) and [v1.2.3](docs/CHANGES-v1.2.3.md)
 
 ## License
 

@@ -1,8 +1,19 @@
 # Codex AutoDev Harness v1.5.0｜UTM VM 真實 Codex CLI 驗收指南
 
-本版本目前只用假 CLI 離線驗證。以下以兩期 Python 待辦清單專案記錄真實 CLI 的驗收步驟。
+## v1.5.0 驗收結果
 
-2026-12-01 的 UTM Linux VM 實測使用 v1.3 和 Codex CLI v0.172.0，歷史結果見 [v1.3 第 8 節](CHANGES-v1.3.md)。
+[2026-12-13 真實 VM 驗收](CHANGES-v1.5.md#live-vm-acceptance-2026-12-13)使用 Ubuntu 24.04.5 ARM64 和 Codex CLI 0.177.3。Harness 在無人值守下，以 Go、SQLite（`modernc.org/sqlite`）和 HTML5 Canvas 完成四期 MMORPG 原型《漂流島 Online》。
+
+1. Sol Builder 在獨立工作樹並行實作各分片。
+2. `coordinator` 從 Luna 升級至 Sol。
+3. Astra 以 high／xhigh 處理高風險戰鬥邏輯與防止物品重複的資料儲存。
+4. Builder 在隔離工作樹編輯文件，GPT-6.3 Astra 以 `advisor_final` 身分通過終審。
+
+全程 90 分鐘，38 次呼叫（Luna 2、Sol 18、Astra 18）都有完整用量紀錄。共用 31,472,413 tokens（31.47M），提示快取命中率 94.3%。Harness 離線測試 146/146 通過。原型的 Go 套件 8/8 通過 `go test -race ./...`，雙客戶端瀏覽器試玩也通過。
+
+## 用兩期 Python 待辦清單專案重測
+
+以下提供較小的驗收範例。歷史結果見 [v1.3 第 8 節](CHANGES-v1.3.md)。
 
 這份範例每期上限 14 次 CLI 呼叫。調查升級、網頁研究及重試均會佔用預算。真實驗收會消耗訂閱額度。先用 `routes` 離線預覽[派工規則](CHANGES-v1.5.md)。
 
@@ -24,7 +35,7 @@ git --version
 codex --version
 ```
 
-- **Python** 需 3.9 以上，**git**、**codex** 都要能執行。
+- 需 Python 3.9+、Git 和 Codex CLI 0.177.3+（`gpt-6.3-astra` 所需）。
 - **GitHub 存取**：repo 是私有的，VM 需要能 clone（`gh auth login` 或已設定的 SSH 金鑰）。
 - **Codex 登入**：用 ChatGPT 訂閱登入，不要用 API key。
 
@@ -41,13 +52,13 @@ codex -c 'forced_login_method="chatgpt"' login status
 
 ```bash
 mkdir -p ~/tmp
-git clone --branch codex/astra-6-3-harness https://github.com/caydendevelop/codex-autodev-harness ~/tmp/harness-selftest
+git clone --branch v1.5.0 https://github.com/caydendevelop/codex-autodev-harness ~/tmp/harness-selftest
 ```
 
-切換到要驗收的 v1.5.0 提交，記錄 `git -C ~/tmp/harness-selftest rev-parse HEAD`、CLI 版本及帳戶可用的模型與推理級別。若 checkout 仍是舊版，先取得 v1.5.0 再繼續。
+記錄 `git -C ~/tmp/harness-selftest rev-parse HEAD`、CLI 版本及帳戶可用的模型與推理級別。
 
 ```bash
-cd ~/tmp/harness-selftest && python3 -m unittest discover -s .auto_dev/tests
+cd ~/tmp/harness-selftest && python3 -IB -m unittest discover -s .auto_dev/tests -v
 ```
 
 預期最後一行 `OK`。記錄實際測試數及略過項，失敗時先檢查輸出。
@@ -164,11 +175,13 @@ git checkout -b feat/auto-dev
 
 ### 2.3 信任專案與 Stop Hook
 
+每個新專案都要先檢查 `.codex/hooks.json`，再從專案根目錄執行下列指令啟用 Stop Hook。
+
 ```bash
-codex -c 'forced_login_method="chatgpt"'
+codex exec --trust
 ```
 
-進入後確認信任工作目錄，輸入 `/hooks` 檢視並信任 `.codex/hooks.json`，再 `/exit` 離開。**這一步若沒做，第 4 節第 3 項會看不到 Stop Hook 收據。**
+v1.5.0 的 `orchestrator.py` 會自動為 `codex exec --json` 加上 `-c 'approval_policy="never"'`，避免非互動模式因無法要求核准而拒絕工具呼叫。若仍遭拒，請核對 CLI 版本、帳戶模型權限和專案內的 Harness 版本。
 
 ---
 
@@ -256,7 +269,7 @@ ls "$STATE_DIR"/hook-receipts/ 2>/dev/null || echo "NO RECEIPTS"
 for f in "$STATE_DIR"/hook-receipts/stop-*.json; do [ -e "$f" ] || continue; id=$(basename "$f" .json); id=${id#stop-}; if ls -d "$STATE_DIR"/p*-builder-"$id" >/dev/null 2>&1; then echo "builder  $id"; else echo "NOT BUILDER  $id"; fi; done
 ```
 
-**預期**：每張收據都是 `builder`，沒有 `NOT BUILDER`。若顯示 `NO RECEIPTS`，代表 Stop Hook 沒有被觸發，多半是 2.3 沒有信任 hooks，請記下來。
+**預期**：每張收據都是 `builder`，沒有 `NOT BUILDER`。主工作樹的 Builder 若缺少收據，請在根目錄執行 `codex exec --trust`，再進入 Codex 用 `/hooks` 檢查。並行分片和隔離文件工作樹不產生收據。
 
 ### 第 4 項：Ctrl+C 能乾淨停止
 
@@ -337,7 +350,7 @@ cd ~/src/sample-todo-autodev && git status --short
 
 ### 第 11 項：用量與 v1.5.0 選用功能
 
-逐期保存 `python3 -I .auto_dev/orchestrator.py status` 的 `usage`。對照本機 `cli.stdout.log` 的 `turn.completed`，確認輸入加輸出等於已知總量，快取計入輸入一次。停用上限或用量未知時，`remaining_tokens` 應為 `null`。另在新範例用 `AUTO_DEV_MAX_PHASE_TOKENS=1` 檢查派工前暫停，單次或整批可超額。用量無法判定時，啟用門檻亦應暫停。
+逐期保存 `python3 -I .auto_dev/orchestrator.py status` 的 `usage`。對照本機 `cli.stdout.log` 的 JSONL `turn.completed` 事件，確認輸入加輸出等於已知總量，快取計入輸入一次。停用上限或用量未知時，`remaining_tokens` 應為 `null`。另在新範例用 `AUTO_DEV_MAX_PHASE_TOKENS=1` 檢查派工前暫停，單次或整批可超額。用量無法判定時，啟用門檻亦應暫停。
 
 如需驗證並行與佇列，按[使用指南 4.4](HARNESS_GUIDE.md#44-並行實作與專案佇列)另建分片互斥的範例。核對首輪分片沒有 Stop Hook、整合後有驗收、修補串行。確認 `watch --once` 只讀取佇列，`run` 只自動重試可重試的唯讀逾時。未實測的項目標為略過。
 
@@ -349,7 +362,7 @@ cd ~/src/sample-todo-autodev && git status --short
 | --- | --- |
 | 省略 `routing` 或關閉 `enabled` | 移除各期派工欄位，確認固定模式只對 `models.builder` 套用 Sol 或 Astra 限制。重新啟用後，以一般 `bugfix` 驗證 Sol high 的實作安排。 |
 | 動態派工的模型檢查 | 在測試副本逐一將 `models.builder`、`models.advisor_plan`、`models.advisor_triage` 的模型改成 Luna、Terra 或未知家族。確認 `routes` 報錯，離線假 CLI 測試亦應在呼叫前拒絕，沒有自動替換或降級。測完還原設定。 |
-| 設定 `task_type` 為 `docs` 並列出 `doc_paths` | 低風險首輪用 Sol medium，首次退修用 Sol high。確認隔離工作樹沒有 Stop Hook 收據，Builder 的差異只涉及指定 Markdown 檔案，另核對 Harness 自動勾選的 `TASKS.md`。 |
+| 設定 `task_type` 為 `docs` 並列出 `doc_paths` | 低風險首輪用 Sol medium，首次退修用 Sol high。另測只修改 `ARCHITECTURE.md` 文字的任務，檔名本身不應觸發 Astra。確認隔離工作樹沒有 Stop Hook 收據，Builder 的差異只涉及指定 Markdown 檔案，另核對 Harness 自動勾選的 `TASKS.md`。 |
 | 並行分片與重試 | 核對第 9 項的每筆 Builder 紀錄，模型均屬 Sol 或 Astra，仍按次計入預算。 |
 | 設定 `task_type` 為 `high_risk` | 由 Astra 規劃、Astra xhigh 實作。確認僅 Builder 使用 `workspace-write`，驗收與審查照常執行。 |
 | 調查不足或反覆失敗 | 對照第 9 項紀錄，確認調查升級和 Astra xhigh 接手修補時仍遵守預算。 |

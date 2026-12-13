@@ -4,10 +4,13 @@
 
 ## v1.5.0（2026-12-13）
 
-- 新範本開啟 `routing`，可用 `python3 -I .auto_dev/orchestrator.py routes` 離線預覽。未設定或停用時沿用固定角色模型。
+- 新範本開啟 10 個角色的動態派工（`routing`），4 個唯讀顧問角色使用 GPT-6.3 Astra，可用 `python3 -I .auto_dev/orchestrator.py routes` 離線預覽。未設定或停用時沿用固定角色模型。
 - 只有 `builder` 角色可寫入工作區，限用 Sol 或 Astra，涵蓋文件、分片、重試和固定模式。`routes` 和執行前檢查會拒絕 Luna、Terra 或未知家族，不會自動換模型。
 - Luna 保留唯讀調查與摘要。新範本的低風險文件首輪由 Sol medium 編輯，首次退修用 Sol high。高風險實作與反覆失敗的修補由 Astra xhigh 接手。
-- 各期可用 `web_research` 授權 Luna 針對公開問題查閱指定官方網域。預設不啟用。真實 CLI 驗收步驟見 [VM 指南](HARNESS_VM_TEST_GUIDE.md)。
+- 各期可用 `web_research` 授權 Luna 針對公開問題查閱指定官方網域。預設不啟用。
+- `gpt-6.3-astra` 需 Codex CLI 0.177.3+。v1.5.0 的 `orchestrator.py` 會自動為 `codex exec --json` 加上 `-c 'approval_policy="never"'`，避免非互動模式因無法要求核准而拒絕工具呼叫。新專案請在根目錄執行 `codex exec --trust` 啟用 Stop Hook。
+- 明示 `task_type=docs` 時，單憑 `ARCHITECTURE.md` 檔名不會從 Sol 升級到 Astra。若任務另有架構設計或高風險訊號，仍可升級。首輪文件編輯與修補均在隔離工作樹執行，只整合 `doc_paths` 指定的 Markdown 檔案。
+- [2026-12-13 真實 VM 驗收](CHANGES-v1.5.md#live-vm-acceptance-2026-12-13)通過。在 Ubuntu ARM64 上完成四期 MMORPG 原型《漂流島 Online》，歷時 90 分鐘，38 次呼叫共用 31.47M tokens，提示快取命中率 94.3%。離線測試 146/146、Go 套件競態檢測 8/8 和雙客戶端試玩均通過。
 
 ## v1.4.0-dev（預發版）
 
@@ -15,7 +18,7 @@
 - 驗證分支、HEAD、候選樹及非空清單。一般 Builder 在 `build_in_flight` 中斷後也可用 `recover --retry` 或 `recover --verify`。兩期佔位測試須先換成實際測試。
 - `status.usage` 按角色與模型彙總 token。`budgets.max_phase_tokens` 預設關閉，派工前檢查，單次或整批可超額。
 - 各期可選 2–4 位 Builder 並行首輪實作，合併驗收後串行修補。新增手動專案佇列及唯讀監看。
-- 目前僅用假 CLI 離線測試。下方真實 VM 驗收紀錄屬 v1.3。
+- v1.4.0-dev 預發版只用假 CLI 離線測試。
 
 ## v1.3
 
@@ -53,4 +56,3 @@ v1.3 發布前的後續修正（獨立審查與 UTM VM 實測）：
 10. **`TASKS.md` 與規格書每一步重讀**：後續 Phase 的提示詞會看到前期已勾選的內容。
 
 自檢由 10 項增為 35 項。
-

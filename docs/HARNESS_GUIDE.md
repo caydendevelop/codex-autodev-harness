@@ -1,6 +1,6 @@
 # Codex AutoDev Harness（v1.5.0）｜使用指南與 Sample Project
 
-本版本適用於 macOS 或 Linux，需 Python 3.9+、Git 及以 ChatGPT 訂閱登入的官方 Codex CLI。新增功能目前僅有離線假 CLI 測試，真實 VM 驗收紀錄屬 v1.3。
+適用於 macOS 或 Linux，需 Python 3.9+、Git 及以 ChatGPT 訂閱登入的官方 Codex CLI 0.177.3+（`gpt-6.3-astra` 所需）。v1.5.0 已通過 [2026-12-13 真實 VM 驗收](CHANGES-v1.5.md#live-vm-acceptance-2026-12-13)。
 
 ## 1. 這套 Harness 是甚麼
 
@@ -19,7 +19,7 @@ Harness 依專案設定規劃、實作和驗證各期工作。
 
 ### 角色分工（v1.5.0）
 
-新範本啟用 `routing`，會按任務類型、調查結果和驗證紀錄選擇模型。**只有 `builder` 可寫入工作區，限用 Sol 或 Astra**。舊專案若未設定 `routing` 或已關閉 `enabled`，仍按原有角色使用固定模型，Builder 同樣受此限制。詳見 [4.5](#45-任務分類與網頁研究) 和 [v1.5 改動報告](CHANGES-v1.5.md)。
+新範本啟用 10 個角色的動態派工（`routing`），會按任務類型、調查結果和驗證紀錄選擇模型。**只有 `builder` 可寫入工作區，限用 Sol 或 Astra**。舊專案若未設定 `routing` 或已關閉 `enabled`，仍按原有角色使用固定模型，Builder 同樣受此限制。詳見 [4.5](#45-任務分類與網頁研究) 和 [v1.5 改動報告](CHANGES-v1.5.md)。
 
 | 角色 | 新範本的模型安排 | 做什麼 | 何時 |
 | ----- | ----- | ----- | ----- |
@@ -80,14 +80,14 @@ Harness 依專案設定規劃、實作和驗證各期工作。
 
 ## 2. 第一步：零額度離線自檢（不呼叫任何雲端模型）
 
-先在新目錄取得要驗收的提交，再執行離線測試。若預設分支尚未包含 v1.5.0，請先切換至已核對的 v1.5.0 提交。
+在新目錄取得 `v1.5.0` 發行標籤，再執行離線測試。
 
 ```bash
 mkdir -p ~/tmp/harness-selftest
-git clone --branch codex/astra-6-3-harness https://github.com/caydendevelop/codex-autodev-harness ~/tmp/harness-selftest
+git clone --branch v1.5.0 https://github.com/caydendevelop/codex-autodev-harness ~/tmp/harness-selftest
 cd ~/tmp/harness-selftest
 bash -n .auto_dev/verify.sh
-python3 -m unittest discover -s .auto_dev/tests -v
+python3 -IB -m unittest discover -s .auto_dev/tests -v
 ```
 
 預期最後一行是 `OK`。記錄實際測試數和略過項。離線測試涵蓋角色、預算、驗收、故障復原及舊設定相容性。
@@ -211,13 +211,13 @@ unset OPENAI_API_KEY CODEX_API_KEY
 codex -c 'forced_login_method="chatgpt"' login status
 ```
 
-若未登入，執行 `codex -c 'forced_login_method="chatgpt"' login` 完成登入。接著從專案根目錄開一次互動 Codex CLI 信任專案與 Stop Hook：
+若未登入，執行 `codex -c 'forced_login_method="chatgpt"' login` 完成登入。每個新專案都要先檢查 `.codex/hooks.json`，再從專案根目錄執行下列指令啟用 Stop Hook。
 
 ```bash
-codex -c 'forced_login_method="chatgpt"'
+codex exec --trust
 ```
 
-進入後確認信任工作目錄，輸入 `/hooks` 檢視並信任 `.codex/hooks.json`，確認後離開（`/exit` 或 `Ctrl+C`）。
+v1.5.0 的 `orchestrator.py` 會自動為 `codex exec --json` 加上 `-c 'approval_policy="never"'`，避免非互動模式因無法要求核准而拒絕工具呼叫。各角色的沙盒權限維持不變。
 
 ### 3.5 啟動全自動開發與即時監控
 
@@ -374,6 +374,8 @@ python3 -I .auto_dev/queue_runner.py watch --once
 
 `doc_paths` 只適用於 `docs`，請逐一列出准許新增或編輯的普通 `.md` 檔案。目錄、glob、隱藏路徑、代理指令檔、規格、任務和測試目錄不適用。文件模式的修補同樣受路徑限制，刪除、符號連結和權限變更會被拒絕。
 
+明示 `task_type=docs` 時，單憑 `ARCHITECTURE.md` 檔名不會從 Sol 升級到 Astra。若任務另有架構設計或高風險訊號，仍可升級。
+
 **網頁研究預設關閉**。需要查閱官方說明時，由擁有人先核准一個可公開的問題及官方網域，再把以下欄位加入相關期別。
 
 ```json
@@ -389,6 +391,8 @@ python3 -I .auto_dev/queue_runner.py watch --once
 | 狀況訊息 | 原因 | 建議處置 |
 | ----- | ----- | ----- |
 | `Paused: Reached max advisor attempts (N)` | 該 Phase 顧問退修達上限，且屬 `high_risk`、測試未全綠、`auto_accept_on_green_cap` 關閉，或有閘門警示（會先印出 `Not auto-accepting Phase N`）。 | 先跑 `.auto_dev/verify.sh <phase> --suite-only`，並查看 `$STATE_DIR/p<phase>-advisor-triage-*.json`；確認方向後用 `AUTO_DEV_MAX_ADVISOR_ATTEMPTS=8 python3 -I .auto_dev/orchestrator.py resume` 多給 3 輪。 |
+| 無法使用 Astra 或工具呼叫遭拒 | CLI 版本、帳戶權限或專案內的 Harness 版本可能不符。 | 用 `codex --version` 確認為 0.177.3+，核對模型權限和第 3.4 節的 `approval_policy` 設定。 |
+| 沒有 Stop Hook 收據 | 專案或 Hook 可能尚未獲信任。 | 主工作樹的 Builder 若缺少收據，請在根目錄執行 `codex exec --trust`，再進入 Codex 用 `/hooks` 檢查。並行分片和隔離文件工作樹不產生收據。 |
 | `Paused: Reached max CLI calls (N)` | 該 Phase 總模型呼叫數達上限。 | 檢查 `$STATE_DIR` 最新審核收據確認沒有無意義重審；確認有進展再用 `AUTO_DEV_MAX_PHASE_CLI_CALLS=30 python3 -I .auto_dev/orchestrator.py resume` 續跑。 |
 | `Paused: Protected harness files differ from the pinned baseline` | `harness.json`、`.auto_dev/` 或 `.codex/` 與基準不同；訊息會列出每個檔案（`A` 新增、`M` 修改、`D` 刪除）。 | **Builder 改的**：刪除 `A` 的檔案，其餘照訊息執行 `git restore --source=<baseline> --worktree -- <path>`，再 `resume`。**你自己改的**：`python3 -I .auto_dev/orchestrator.py pin "原因"` 接受新版本，再 `resume`。 |
 | `<role> CLI exited N` | CLI 非零退出。 | 查 `cli.log` 及 `status`。有未完成寫入時先照下方復原，其餘修正後 `resume`。 |
@@ -425,7 +429,7 @@ python3 -I .auto_dev/queue_runner.py watch --once
 | `CODEX_HARNESS_STATE_ROOT` | state 根目錄 | `~/.local/state/codex-autodev-harness` |
 | `CODEX_CLI_BIN` | Codex CLI 執行檔 | `codex` |
 
-`status` 的 `usage` 顯示本期按角色、模型統計的輸入、輸出及快取。`total_tokens` 為已知 input 與 output 之和，快取命中是 input 的一部分。`unknown_calls` 包括欠缺用量的舊呼叫。`remaining_tokens` 在停用或用量不明時為 `null`。啟用門檻後，每次呼叫或並行批次開始前核對，達標或總量未知會暫停。已派出的單次或整批工作可超額。
+`.auto_dev/usage.py` 讀取 `cli.stdout.log` 中的 JSONL `turn.completed` 事件。`status` 的 `usage` 顯示本期按角色、模型統計的輸入、輸出及快取。`total_tokens` 為已知 input 與 output 之和，快取命中是 input 的一部分。`unknown_calls` 包括欠缺用量的舊呼叫。`remaining_tokens` 在停用或用量不明時為 `null`。啟用門檻後，每次呼叫或並行批次開始前核對，達標或總量未知會暫停。已派出的單次或整批工作可超額。
 
 升級到 v1.5.0 時先核對變更，保留專案自己的測試、模型與設定。加入 `routing` 前，核對各模型與推理級別能否使用。進行中的專案沿用既有 `pin` 流程，舊呼叫缺失的用量會留作未知。下列 5.3、5.4 為歷史升級步驟。
 
@@ -451,13 +455,13 @@ python3 -I .auto_dev/queue_runner.py watch --once
 
 * 當期測試仍由 Builder 撰寫，覆蓋是否足夠只由 Reviewer 判斷；`test_paths` 只保護已升階各期的測試。
 * repo 內的 `orchestrator.py` 位於 Builder 可寫範圍：執行中的 orchestrator 會在每次 Builder 結束後立刻偵測改動，但若偵測到後未還原就重新啟動，跑的就是被改過的程式。需要時改用 4.3 的工作區外可信副本。
-* v1.3 曾在 macOS 上的 UTM Linux VM 用 Codex CLI v0.172.0 跑完兩期範例。v1.5.0、直接在 macOS 宿主執行及大型專案仍待實測。
+* v1.5.0 的四期 Go 專案已在 Ubuntu ARM64 VM 通過驗收。這次驗收未涵蓋直接在 macOS 宿主執行的情境。
 
 ### 5.7 真實 Codex CLI 驗收清單
 
 逐步操作、可直接複製的檢查指令與結果回報表見 [`HARNESS_VM_TEST_GUIDE.md`](HARNESS_VM_TEST_GUIDE.md)。
 
-請在 v1.5.0 的確切提交上完整驗收，另外記錄模型、CLI 版本和用量欄位。
+重跑驗收時，請記錄提交、模型、CLI 版本和用量欄位。
 
 1. **結果**。成功呼叫優先讀取 `result.txt`，缺檔時從 JSONL 的最後一則 `agent_message` 取答覆，舊 CLI 的純文字輸出仍可用。核對計畫沒有混入事件或 stderr。
 2. **`cli.log` 格式與 v1.2.2 相同**：stdout、`--- STDERR ---`、stderr。
