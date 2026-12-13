@@ -95,6 +95,30 @@ class RoutingTests(unittest.TestCase):
             route = routing.classify(self.phase, task, "", [])
             self.assertEqual(route["task_type"], expected)
 
+    def test_only_declared_markdown_names_are_ignored_as_keywords(self):
+        paths = ["docs/ENGINE_ARCHITECTURE.md", "SYSTEM_ARCHITECTURE.MD",
+                 "docs/login/transactions.md", "docs/登入 (login).md"]
+        self.phase.update(task_type="docs", doc_paths=paths, name="Edit ENGINE_ARCHITECTURE.md")
+        task = "Update ./docs/ENGINE_ARCHITECTURE.md and SYSTEM_ARCHITECTURE.md."
+        spec = "Revise `docs/login/transactions.md` and docs/登入 (login).md"
+        route = routing.classify(self.phase, task, spec, [], paths)
+        self.assertEqual((route["task_type"], route["investigator"]), ("docs", "luna"))
+        for other in ("login", "other/login.md", "docs/login/transactions.md.bak"):
+            with self.subTest(other=other):
+                route = routing.classify(self.phase, task, spec + " " + other, [])
+                self.assertEqual(route["task_type"], "high_risk")
+
+    def test_docs_builder_cap_survives_escalation_and_repeated_repairs(self):
+        self.phase.update(task_type="docs", doc_paths=["docs/guide.md"])
+        for route in (routing.classify(self.phase, "See src/ledger/api", "", ["src/ledger"]),
+                      routing.classify(self.phase, "Explain architecture", "", [])):
+            self.assertEqual(route["investigator"], "astra")
+            self.assertEqual(self.pick(route), ("builder", "medium"))
+            for flags in ({"reviews": 2}, {"feedback": "repair"}, {"verify_failures": 2},
+                          {"stage": "advisor_build"}, {"stage": "advisor_build_in_flight"}):
+                with self.subTest(flags=flags):
+                    self.assertEqual(self.pick(route, **flags), ("builder", "high"))
+
     def test_docs_require_isolated_literal_markdown_paths(self):
         self.phase.update(task_type="docs", doc_paths=["docs/README.md"])
         settings = {"enabled": True, "high_risk_paths": ["src/ledger/"]}

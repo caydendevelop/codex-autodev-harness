@@ -4,7 +4,7 @@
 
 An outer harness that drives the official **Codex CLI** through fully automated development. You write a spec (`docs/SPEC.md`) and a phased task list (`TASKS.md`); the harness then plans, builds, tests, reviews and promotes one phase after another until everything is done. It is language-agnostic: Python, Go, TypeScript, Swift and Rust all work, as long as each phase's tests run with a single command.
 
-**v1.5.0 (2026-12-13).** The template routes work across 10 roles based on task, risk and results. Four read-only advisors use GPT-6.3 Astra. Projects that omit `routing` or set `"enabled": false` keep their fixed role assignments.
+**v1.5.1 (2026-12-14).** The template routes work across 10 roles based on task, risk and results. Four read-only advisors use GPT-6.3 Astra. Projects that omit `routing` or set `"enabled": false` keep their fixed role assignments.
 
 | Role | Typical assignment in the new template | What it does |
 | --- | --- | --- |
@@ -19,9 +19,11 @@ An outer harness that drives the official **Codex CLI** through fully automated 
 | `advisor_reviewer` | `gpt-6.3-astra` medium | Reviews advisor-directed repairs |
 | `advisor_final` | `gpt-6.3-astra` high | Reviews the entire project before completion |
 
-The template uses Sol medium for typical features and first-pass low-risk documentation edits. Sol high handles ordinary bug fixes and the first revision. Astra xhigh handles high-risk work and repeated failures. Luna’s investigation, research and log summaries remain read-only.
+The template uses Sol medium for typical features and Sol high for ordinary bug fixes and the first revision. Astra xhigh handles high-risk code changes and repeated failures.
 
-For `task_type=docs`, list each permitted Markdown file in `doc_paths`. Both edits and repairs run in an isolated Git worktree. The filename `ARCHITECTURE.md` alone does not trigger Astra. Design work or high-risk content can still trigger escalation.
+For `task_type=docs`, list each permitted Markdown file in `doc_paths` and configure `models.builder` with Sol. The isolated worktree uses Sol medium for the first edit and Sol high for every repair. Keywords in listed filenames such as `ENGINE_ARCHITECTURE.md` or `login.md` do not trigger escalation. Other risk signals can still escalate investigation and planning.
+
+Read-only investigation, planning, review, advisor and log summary calls get one retry with the exact validation error if the reply is empty or malformed. The retry counts against phase budgets. JSON roles use `--output-schema` on both attempts. This retry excludes builders and web research. Read-only CLI processes default to `GOCACHE=/tmp/go-build` when unset.
 
 **Sol is the minimum for every builder**, including parallel workers, retries and legacy fixed assignments. Dynamic routing checks `models.builder`, `models.advisor_plan` and `models.advisor_triage`. Fixed mode checks only `models.builder`. Both `routes` and the pre-run check reject Luna, Terra and unknown model families for these settings. The harness never silently substitutes or downgrades a model.
 
@@ -45,10 +47,10 @@ Other safeguards:
 
 ### 1. Create your project
 
-Use a fresh directory and export the `v1.5.0` release tag.
+Use a fresh directory and export the `v1.5.1` release tag.
 
 ```bash
-git clone --branch v1.5.0 https://github.com/caydendevelop/codex-autodev-harness ~/tmp/codex-autodev-harness
+git clone --branch v1.5.1 https://github.com/caydendevelop/codex-autodev-harness ~/tmp/codex-autodev-harness
 mkdir -p ~/src
 mkdir ~/src/my-project && git -C ~/tmp/codex-autodev-harness archive HEAD | tar -xf - -C ~/src/my-project
 cd ~/src/my-project && git init -b master
@@ -166,7 +168,7 @@ Parallel worktrees share Git refs. The Stop Hook is disabled for these workers. 
 
 | Message | What to do |
 | --- | --- |
-| Astra unavailable or tools refused in non-interactive runs | Check `codex --version` (0.177.3+) and model access. The v1.5.0 `orchestrator.py` automatically passes `-c 'approval_policy="never"'` to `codex exec --json`. Check for an older project copy. |
+| Astra unavailable or tools refused in non-interactive runs | Check `codex --version` (0.177.3+) and model access. The v1.5.1 `orchestrator.py` automatically passes `-c 'approval_policy="never"'` to `codex exec --json`. Check for an older project copy. |
 | Missing Stop Hook receipts for a main-worktree builder | Run `codex exec --trust` from the project root and check `/hooks` in Codex |
 | `Reached max CLI calls (N)` | The phase's call budget is used up. Check the latest review receipt for progress, then raise `AUTO_DEV_MAX_PHASE_CLI_CALLS` and `resume` |
 | `Reached max advisor attempts (N)` | Repair attempts are used up. Run `.auto_dev/verify.sh <phase> --suite-only` to see the tests, then raise `AUTO_DEV_MAX_ADVISOR_ATTEMPTS` or use `promote --manual` |
@@ -176,7 +178,7 @@ Parallel worktrees share Git refs. The Stop Hook is disabled for these workers. 
 ## Validation status
 
 - **[Live VM acceptance, 2026-12-13](docs/CHANGES-v1.5.md#live-vm-acceptance-2026-12-13).** On Ubuntu 24.04.5 ARM64 with Codex CLI 0.177.3, v1.5.0 completed the four-phase *漂流島 Online* MMORPG prototype using Go, SQLite and HTML5 Canvas in 90 minutes. The 38 calls used 31.47M tokens with a 94.3% prompt cache hit rate. All 8/8 Go packages passed `go test -race ./...`, and the dual-client browser playtest passed.
-- **Offline checks.** 146/146 passed with a fake CLI. Run `python3 -IB -m unittest discover -s .auto_dev/tests -v` without consuming model quota.
+- **Offline checks.** 155/155 passed with a fake CLI. Run `python3 -IB -m unittest discover -s .auto_dev/tests -v` without consuming model quota.
 
 ## Documentation
 

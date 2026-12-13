@@ -32,10 +32,12 @@ log_file = pathlib.Path(os.environ["FAKE_CODEX_LOG"])
 with log_file.open("a") as f:
     f.write(json.dumps({
         "args": args,
+        "gocache": os.environ.get("GOCACHE"),
         "phase": os.environ.get("AUTO_DEV_PHASE"),
         "hook_env": sorted(k for k in os.environ if k in (
             "AUTO_DEV_RUN_ID", "AUTO_DEV_PHASE", "AUTO_DEV_STATE_DIR", "AUTO_DEV_MAX_HOOK_BLOCKS", "AUTO_DEV_TEST_TIMEOUT")),
         "prompt_head": prompt[:160],
+        "prompt_tail": prompt[-300:],
         "markers": [m for m in ("GATE INTEGRITY WARNINGS", "Keep harness.json", "- [ ] Implement core module",
                                 "AMEND-MARKER", "FINAL-MARKER", "NOTES: tests live")
                     if m in prompt],
@@ -58,6 +60,13 @@ if sleep_for:
     time.sleep(sleep_for)
 
 def emit(text):
+    # Inject one malformed reply per matching prompt prefix, across CLI processes.
+    overrides = json.loads(os.environ.get("FAKE_BAD_ONCE", "{}"))
+    for index, (prefix, bad_reply) in enumerate(overrides.items()):
+        marker = log_file.parent / f"bad-{index}"
+        if prompt.startswith(prefix) and not marker.exists():
+            marker.touch()
+            text = bad_reply
     if os.environ.get("FAKE_USAGE"):
         print(json.dumps({"type": "turn.completed", "usage": {
             "input_tokens": 10, "cached_input_tokens": 6, "output_tokens": 5}}))

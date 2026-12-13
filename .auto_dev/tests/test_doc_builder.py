@@ -159,3 +159,32 @@ class DocumentationBuilderTests(unittest.TestCase):
         self.assertTrue(all(c["hook_env"] == [] for c in builders))
         self.assertEqual(len(list(self.h.state_dir.glob("p1-parallel-*/manifest.json"))), 2)
         self.assertEqual((self.repo / "docs/guide.md").read_text(), "Revised")
+
+    def test_protected_path_in_plan_keeps_docs_on_sol_through_advisor_repair(self):
+        path = self.repo / "harness.json"
+        cfg = json.loads(path.read_text())
+        cfg["routing"]["high_risk_paths"] = ["private/ledger"]
+        path.write_text(json.dumps(cfg))
+        self.fake.write_text(self.fake.read_text().replace(
+            "add the invalid-id error test first.", "Consult private/ledger/index."))
+        result = self.helpers._run_orch(self.repo, self.fake, self.state_root, "run", extra_env={
+            "FAKE_PLAN": "revise", "FAKE_CODEX_MODE": "reject_once", "AUTO_DEV_MAX_REVIEW_ROUNDS": "1"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        state = self.helpers._full_state(self.state_root)
+        self.assertEqual((state["route"]["task_type"], state["advisor_attempt"]), ("high_risk", 1))
+        calls = self.helpers._calls(self.state_root)
+        builders = [self.helpers._cli_flags(c) for c in calls if "workspace-write" in c["args"]]
+        self.assertEqual(builders, [("gpt-6.2-sol", "medium", "workspace-write"),
+                                    ("gpt-6.2-sol", "high", "workspace-write")])
+        self.assertEqual((self.repo / "docs/guide.md").read_text(), "Revised")
+
+    def test_explicit_astra_builder_cannot_bypass_docs_cap(self):
+        path = self.repo / "harness.json"
+        cfg = json.loads(path.read_text())
+        cfg["models"]["builder"]["model"] = "gpt-6.3-astra"
+        path.write_text(json.dumps(cfg))
+        for command in ("routes", "run"):
+            result = self.helpers._run_orch(self.repo, self.fake, self.state_root, command)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("task_type=docs requires a Sol model", result.stderr)
+        self.assertFalse((self.state_root / "calls.jsonl").exists())

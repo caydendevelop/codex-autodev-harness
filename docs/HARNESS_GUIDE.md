@@ -1,4 +1,4 @@
-# Codex AutoDev Harness（v1.5.0）｜使用指南與 Sample Project
+# Codex AutoDev Harness（v1.5.1）｜使用指南與 Sample Project
 
 適用於 macOS 或 Linux，需 Python 3.9+、Git 及以 ChatGPT 訂閱登入的官方 Codex CLI 0.177.3+（`gpt-6.3-astra` 所需）。v1.5.0 已通過 [2026-12-13 真實 VM 驗收](CHANGES-v1.5.md#live-vm-acceptance-2026-12-13)。
 
@@ -17,7 +17,7 @@ Harness 依專案設定規劃、實作和驗證各期工作。
 | `.auto_dev/research.py` | 驗證公開查詢、CLI 搜尋事件及引用網址。 |
 | `.auto_dev/queue_runner.py` | 管理明確加入本機佇列的專案，見 4.4。 |
 
-### 角色分工（v1.5.0）
+### 角色分工（v1.5.1）
 
 新範本啟用 10 個角色的動態派工（`routing`），會按任務類型、調查結果和驗證紀錄選擇模型。**只有 `builder` 可寫入工作區，限用 Sol 或 Astra**。舊專案若未設定 `routing` 或已關閉 `enabled`，仍按原有角色使用固定模型，Builder 同樣受此限制。詳見 [4.5](#45-任務分類與網頁研究) 和 [v1.5 改動報告](CHANGES-v1.5.md)。
 
@@ -44,6 +44,11 @@ Harness 依專案設定規劃、實作和驗證各期工作。
 **額度估算**。兩道把關都開啟、調查一次完成、單一 Builder 且無網頁研究或退修時，每期通常 5 次 CLI 呼叫，最後一期另加 1 次終審。調查升級、重新規劃、網頁研究、長紀錄摘要、額外分片及修補均佔用呼叫預算。下方範例將每期上限設為 14。
 
 ### 內建防線
+
+**v1.5.1 新增**
+
+* 唯讀調查、規劃、審查、顧問或摘要回覆空白或格式錯誤時，會附上原始驗證錯誤重試一次。JSON 角色兩次均使用 `--output-schema`。重試另計 CLI 呼叫與 token 用量。Builder、網頁研究、CLI 執行失敗與逾時不適用此機制。
+* 唯讀 CLI 子程序在未設定 `GOCACHE` 時預設使用 `/tmp/go-build`。
 
 **v1.5 新增**
 
@@ -80,11 +85,11 @@ Harness 依專案設定規劃、實作和驗證各期工作。
 
 ## 2. 第一步：零額度離線自檢（不呼叫任何雲端模型）
 
-在新目錄取得 `v1.5.0` 發行標籤，再執行離線測試。
+在新目錄取得 `v1.5.1` 發行標籤，再執行離線測試。
 
 ```bash
 mkdir -p ~/tmp/harness-selftest
-git clone --branch v1.5.0 https://github.com/caydendevelop/codex-autodev-harness ~/tmp/harness-selftest
+git clone --branch v1.5.1 https://github.com/caydendevelop/codex-autodev-harness ~/tmp/harness-selftest
 cd ~/tmp/harness-selftest
 bash -n .auto_dev/verify.sh
 python3 -IB -m unittest discover -s .auto_dev/tests -v
@@ -98,7 +103,7 @@ python3 -IB -m unittest discover -s .auto_dev/tests -v
 
 ### 3.1 建立 Sample Project 並初始化 Git
 
-使用新目錄，避免覆寫舊專案。`master` 放乾淨基準，開發在 `feat/auto-dev` 進行。下例沿用第 2 節的來源，匯出前請確認已在要驗收的 v1.5.0 提交。
+使用新目錄，避免覆寫舊專案。`master` 放乾淨基準，開發在 `feat/auto-dev` 進行。下例沿用第 2 節的來源，匯出前請確認已在要驗收的 v1.5.1 提交。
 
 ```bash
 mkdir -p ~/src
@@ -217,7 +222,7 @@ codex -c 'forced_login_method="chatgpt"' login status
 codex exec --trust
 ```
 
-v1.5.0 的 `orchestrator.py` 會自動為 `codex exec --json` 加上 `-c 'approval_policy="never"'`，避免非互動模式因無法要求核准而拒絕工具呼叫。各角色的沙盒權限維持不變。
+v1.5.1 的 `orchestrator.py` 會自動為 `codex exec --json` 加上 `-c 'approval_policy="never"'`，避免非互動模式因無法要求核准而拒絕工具呼叫。各角色的沙盒權限維持不變。
 
 ### 3.5 啟動全自動開發與即時監控
 
@@ -360,11 +365,11 @@ python3 -I .auto_dev/queue_runner.py watch --once
 | --- | --- |
 | `feature`、`tests`、`bugfix` | 一般由 Luna low 調查。功能與測試通常用 Sol medium 實作，修錯用 Sol high。 |
 | `dependencies` | 由 Sol medium 開始調查相依關係。 |
-| `docs` | 須明確列出 `doc_paths`，不能同時指定 `builders`。低風險首輪由 Sol medium 編輯，首次退修用 Sol high。兩者均在隔離工作樹執行，核對檔案範圍後才整合。 |
+| `docs` | 須明確列出 `doc_paths`，不能同時指定 `builders`。請將 `models.builder` 設為 Sol。首輪用 Sol medium，所有修補用 Sol high。兩者均在隔離工作樹執行，核對檔案範圍後才整合。 |
 | `architecture`、`business_logic`、`data_integrity` | 由 Astra high 調查、規劃和實作。 |
 | `high_risk` | 由 Astra high 調查與規劃，Astra xhigh 實作。 |
 
-調查不足時可從 Luna 升到 Sol，再升至 Astra。辨識到高風險可直接升至 Astra。若 Astra 仍無法判斷，先釐清需求。反覆驗證失敗或進入顧問修補流程時，Astra xhigh 擔任 Builder，仍須通過驗收及審查。
+調查不足時可從 Luna 升到 Sol，再升至 Astra。辨識到高風險可直接升至 Astra。若 Astra 仍無法判斷，先釐清需求。除文件模式外，反覆驗證失敗或進入顧問修補流程時，Astra xhigh 擔任 Builder，仍須通過驗收及審查。
 
 例如只修改一份文件，可在**該期物件內**加上以下欄位，保留原有 `id`、`name`、`test_cmd` 與 `test_paths`。
 
@@ -374,7 +379,7 @@ python3 -I .auto_dev/queue_runner.py watch --once
 
 `doc_paths` 只適用於 `docs`，請逐一列出准許新增或編輯的普通 `.md` 檔案。目錄、glob、隱藏路徑、代理指令檔、規格、任務和測試目錄不適用。文件模式的修補同樣受路徑限制，刪除、符號連結和權限變更會被拒絕。
 
-明示 `task_type=docs` 時，單憑 `ARCHITECTURE.md` 檔名不會從 Sol 升級到 Astra。若任務另有架構設計或高風險訊號，仍可升級。
+明示 `task_type=docs` 時，`doc_paths` 所列檔名中的關鍵字不會觸發升級。任務、調查或計畫另有高風險訊號時，調查與規劃仍可升級到 Astra，文件編輯與修補維持使用 Sol。
 
 **網頁研究預設關閉**。需要查閱官方說明時，由擁有人先核准一個可公開的問題及官方網域，再把以下欄位加入相關期別。
 
@@ -431,7 +436,7 @@ python3 -I .auto_dev/queue_runner.py watch --once
 
 `.auto_dev/usage.py` 讀取 `cli.stdout.log` 中的 JSONL `turn.completed` 事件。`status` 的 `usage` 顯示本期按角色、模型統計的輸入、輸出及快取。`total_tokens` 為已知 input 與 output 之和，快取命中是 input 的一部分。`unknown_calls` 包括欠缺用量的舊呼叫。`remaining_tokens` 在停用或用量不明時為 `null`。啟用門檻後，每次呼叫或並行批次開始前核對，達標或總量未知會暫停。已派出的單次或整批工作可超額。
 
-升級到 v1.5.0 時先核對變更，保留專案自己的測試、模型與設定。加入 `routing` 前，核對各模型與推理級別能否使用。進行中的專案沿用既有 `pin` 流程，舊呼叫缺失的用量會留作未知。下列 5.3、5.4 為歷史升級步驟。
+升級到 v1.5.1 時先核對變更，保留專案自己的測試、模型與設定。加入 `routing` 前，核對各模型與推理級別能否使用。進行中的專案沿用既有 `pin` 流程，舊呼叫缺失的用量會留作未知。下列 5.3、5.4 為歷史升級步驟。
 
 ### 5.3 從 v1.2.3 升級到 v1.3
 
