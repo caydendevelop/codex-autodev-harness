@@ -1,4 +1,4 @@
-# Codex AutoDev Harness v1.5.0｜UTM VM 真實 Codex CLI 驗收指南
+# Codex AutoDev Harness v1.5.1｜UTM VM 真實 Codex CLI 驗收指南
 
 ## v1.5.0 驗收結果
 
@@ -52,7 +52,7 @@ codex -c 'forced_login_method="chatgpt"' login status
 
 ```bash
 mkdir -p ~/tmp
-git clone --branch v1.5.0 https://github.com/caydendevelop/codex-autodev-harness ~/tmp/harness-selftest
+git clone --branch v1.5.1 https://github.com/caydendevelop/codex-autodev-harness ~/tmp/harness-selftest
 ```
 
 記錄 `git -C ~/tmp/harness-selftest rev-parse HEAD`、CLI 版本及帳戶可用的模型與推理級別。
@@ -181,7 +181,7 @@ git checkout -b feat/auto-dev
 codex exec --trust
 ```
 
-v1.5.0 的 `orchestrator.py` 會自動為 `codex exec --json` 加上 `-c 'approval_policy="never"'`，避免非互動模式因無法要求核准而拒絕工具呼叫。若仍遭拒，請核對 CLI 版本、帳戶模型權限和專案內的 Harness 版本。
+v1.5.1 的 `orchestrator.py` 會自動為 `codex exec --json` 加上 `-c 'approval_policy="never"'`，避免非互動模式因無法要求核准而拒絕工具呼叫。若仍遭拒，請核對 CLI 版本、帳戶模型權限和專案內的 Harness 版本。
 
 ---
 
@@ -195,7 +195,7 @@ python3 -I .auto_dev/orchestrator.py status
 python3 -I .auto_dev/orchestrator.py routes
 ```
 
-`status` 應顯示 `"initialized": false` 與 `"harness_version": "1.5.0"`。若狀態屬其他專案，先核對路徑與分支。移動過的專案用 `adopt`，原路徑殘留的舊狀態才用 `reset --yes` 封存。
+`status` 應顯示 `"initialized": false` 與 `"harness_version": "1.5.1"`。若狀態屬其他專案，先核對路徑與分支。移動過的專案用 `adopt`，原路徑殘留的舊狀態才用 `reset --yes` 封存。
 
 記下 `routes` 的初始派工。這份範例啟用動態選擇，沒有設定網頁研究。確認模型與額度合適後再開始。
 
@@ -348,7 +348,7 @@ cd ~/src/sample-todo-autodev && git status --short
 
 **預期**：若 Codex 在輸出開頭印出 sandbox 設定，這些角色都應是 `read-only`（沒印出就略過這部分，記為「無法從輸出確認」）。`git status` 只出現實作檔（`todo_cli.py`）、測試（`tests/phase_01/`、`tests/phase_02/`）與 `TASKS.md`，沒有其他意外檔案。
 
-### 第 11 項：用量與 v1.5.0 選用功能
+### 第 11 項：用量與 v1.5.1 選用功能
 
 逐期保存 `python3 -I .auto_dev/orchestrator.py status` 的 `usage`。對照本機 `cli.stdout.log` 的 JSONL `turn.completed` 事件，確認輸入加輸出等於已知總量，快取計入輸入一次。停用上限或用量未知時，`remaining_tokens` 應為 `null`。另在新範例用 `AUTO_DEV_MAX_PHASE_TOKENS=1` 檢查派工前暫停，單次或整批可超額。用量無法判定時，啟用門檻亦應暫停。
 
@@ -362,7 +362,7 @@ cd ~/src/sample-todo-autodev && git status --short
 | --- | --- |
 | 省略 `routing` 或關閉 `enabled` | 移除各期派工欄位，確認固定模式只對 `models.builder` 套用 Sol 或 Astra 限制。重新啟用後，以一般 `bugfix` 驗證 Sol high 的實作安排。 |
 | 動態派工的模型檢查 | 在測試副本逐一將 `models.builder`、`models.advisor_plan`、`models.advisor_triage` 的模型改成 Luna、Terra 或未知家族。確認 `routes` 報錯，離線假 CLI 測試亦應在呼叫前拒絕，沒有自動替換或降級。測完還原設定。 |
-| 設定 `task_type` 為 `docs` 並列出 `doc_paths` | 低風險首輪用 Sol medium，首次退修用 Sol high。另測只修改 `ARCHITECTURE.md` 文字的任務，檔名本身不應觸發 Astra。確認隔離工作樹沒有 Stop Hook 收據，Builder 的差異只涉及指定 Markdown 檔案，另核對 Harness 自動勾選的 `TASKS.md`。 |
+| 設定 `task_type` 為 `docs` 並列出 `doc_paths` | 首輪用 Sol medium，所有修補用 Sol high，即使計畫提及高風險路徑也一樣。另測 `ENGINE_ARCHITECTURE.md` 與 `login.md`，檔名本身不應觸發 Astra。確認隔離工作樹沒有 Stop Hook 收據，Builder 的差異只涉及指定 Markdown 檔案，另核對 Harness 自動勾選的 `TASKS.md`。 |
 | 並行分片與重試 | 核對第 9 項的每筆 Builder 紀錄，模型均屬 Sol 或 Astra，仍按次計入預算。 |
 | 設定 `task_type` 為 `high_risk` | 由 Astra 規劃、Astra xhigh 實作。確認僅 Builder 使用 `workspace-write`，驗收與審查照常執行。 |
 | 調查不足或反覆失敗 | 對照第 9 項紀錄，確認調查升級和 Astra xhigh 接手修補時仍遵守預算。 |

@@ -2,6 +2,12 @@
 
 完整改動報告見 [v1.5](CHANGES-v1.5.md)、[v1.3](CHANGES-v1.3.md)、[v1.2.3](CHANGES-v1.2.3.md)。
 
+## v1.5.1（2026-12-14）
+
+- 唯讀調查、規劃、審查、顧問及摘要輸出格式錯誤時，附上原始驗證錯誤重試一次，仍受呼叫與 token 預算限制。JSON 角色沿用 `--output-schema`。Builder 不會自動重送。
+- `task_type=docs` 忽略 `doc_paths` 檔名中的風險關鍵字。即使調查或計畫提及高風險路徑，隔離編輯仍用 Sol medium，所有修補用 Sol high。
+- 唯讀 CLI 子程序在未設定 `GOCACHE` 時預設使用 `/tmp/go-build`。
+
 ## v1.5.0（2026-12-13）
 
 - 新範本開啟 10 個角色的動態派工（`routing`），4 個唯讀顧問角色使用 GPT-6.3 Astra，可用 `python3 -I .auto_dev/orchestrator.py routes` 離線預覽。未設定或停用時沿用固定角色模型。

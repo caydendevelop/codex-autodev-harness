@@ -4,7 +4,7 @@
 
 用官方 **Codex CLI** 全自動開發軟體的外層 harness：你寫好規格（`docs/SPEC.md`）和分期任務清單（`TASKS.md`），它就一期一期地規劃、實作、測試、審查並升階，直到全部完成。harness 與語言無關，Python、Go、TypeScript、Swift、Rust 都能用，只要每期能用一行指令跑測試。
 
-**v1.5.0（2026-12-13）**。新範本啟用 10 個角色的動態派工，按每期任務、風險和執行結果選模型。4 個唯讀顧問角色使用 GPT-6.3 Astra。舊專案若沒有 `routing` 或設定 `"enabled": false`，仍按角色使用固定模型。
+**v1.5.1（2026-12-14）**。新範本啟用 10 個角色的動態派工，按每期任務、風險和執行結果選模型。4 個唯讀顧問角色使用 GPT-6.3 Astra。舊專案若沒有 `routing` 或設定 `"enabled": false`，仍按角色使用固定模型。
 
 | 角色 | 新範本常見安排 | 做什麼 |
 | --- | --- | --- |
@@ -19,9 +19,11 @@
 | `advisor_reviewer` | `gpt-6.3-astra` medium | 複審顧問指定的修補 |
 | `advisor_final` | `gpt-6.3-astra` high | 完成前終審整體成果 |
 
-新範本的一般功能及低風險文件編輯首輪用 Sol medium，修錯及首次退修用 Sol high。高風險或反覆失敗的工作由 Astra xhigh 實作。Luna 的調查、研究與摘要仍為唯讀。
+新範本的一般功能首輪用 Sol medium，修錯及首次退修用 Sol high。高風險或反覆失敗的程式修改由 Astra xhigh 實作。
 
-設定 `task_type=docs` 時，用 `doc_paths` 逐一列出允許編輯的 Markdown 檔案。首輪編輯和修補都在隔離的 Git 工作樹進行。單憑 `ARCHITECTURE.md` 檔名不會升級到 Astra，涉及架構設計或高風險內容仍可升級。
+設定 `task_type=docs` 時，用 `doc_paths` 逐一列出允許編輯的 Markdown 檔案，並將 `models.builder` 設為 Sol。首輪用 Sol medium，所有修補用 Sol high，均在隔離的 Git 工作樹進行。列出的檔名如 `ENGINE_ARCHITECTURE.md` 或 `login.md` 不會因關鍵字觸發升級。其他風險訊號仍可讓調查與規劃升級。
+
+唯讀調查、規劃、審查、顧問及摘要回覆空白或格式錯誤時，會附上原始驗證錯誤重試一次，仍計入本期預算。JSON 角色兩次都使用 `--output-schema`。Builder 與網頁研究不適用此重試。唯讀 CLI 子程序在未設定 `GOCACHE` 時預設使用 `/tmp/go-build`。
 
 **Builder 最低使用 Sol**，包括並行分片、重試和舊版固定模式。動態派工會檢查 `models.builder`、`models.advisor_plan` 和 `models.advisor_triage`，固定模式只檢查 `models.builder`。若指定 Luna、Terra 或未知模型家族，`routes` 和執行前檢查都會報錯，不會自動替換或降級。
 
@@ -45,10 +47,10 @@
 
 ### 1. 建立專案
 
-請使用新目錄，從 `v1.5.0` 發行標籤匯出範本。
+請使用新目錄，從 `v1.5.1` 發行標籤匯出範本。
 
 ```bash
-git clone --branch v1.5.0 https://github.com/caydendevelop/codex-autodev-harness ~/tmp/codex-autodev-harness
+git clone --branch v1.5.1 https://github.com/caydendevelop/codex-autodev-harness ~/tmp/codex-autodev-harness
 mkdir -p ~/src
 mkdir ~/src/my-project && git -C ~/tmp/codex-autodev-harness archive HEAD | tar -xf - -C ~/src/my-project
 cd ~/src/my-project && git init -b master
@@ -166,7 +168,7 @@ AUTO_DEV_MAX_PHASE_CLI_CALLS=30 AUTO_DEV_MAX_ADVISOR_ATTEMPTS=8 python3 -I .auto
 
 | 訊息 | 處置 |
 | --- | --- |
-| 無法使用 Astra 或非互動模式拒絕工具呼叫 | 用 `codex --version` 確認版本為 0.177.3+，再核對帳戶模型權限及專案內的 `orchestrator.py` 版本。v1.5.0 會自動為 `codex exec --json` 加上 `-c 'approval_policy="never"'`。 |
+| 無法使用 Astra 或非互動模式拒絕工具呼叫 | 用 `codex --version` 確認版本為 0.177.3+，再核對帳戶模型權限及專案內的 `orchestrator.py` 版本。v1.5.1 會自動為 `codex exec --json` 加上 `-c 'approval_policy="never"'`。 |
 | 主工作樹的 Builder 沒有 Stop Hook 收據 | 在專案根目錄執行 `codex exec --trust`，再進入 Codex 用 `/hooks` 檢查 |
 | `Reached max CLI calls (N)` | 該期呼叫次數用完。看最新的審查收據確認有進展，再用 `AUTO_DEV_MAX_PHASE_CLI_CALLS` 調高後 `resume` |
 | `Reached max advisor attempts (N)` | 顧問修補次數用完。先跑 `.auto_dev/verify.sh <期別> --suite-only` 看測試狀態，再決定調高 `AUTO_DEV_MAX_ADVISOR_ATTEMPTS` 或 `promote --manual` |
@@ -178,7 +180,7 @@ AUTO_DEV_MAX_PHASE_CLI_CALLS=30 AUTO_DEV_MAX_ADVISOR_ATTEMPTS=8 python3 -I .auto
 ## 驗證狀態
 
 - **[2026-12-13 真實 VM 驗收](docs/CHANGES-v1.5.md#live-vm-acceptance-2026-12-13)**。v1.5.0 在 Ubuntu 24.04.5 ARM64 上使用 Codex CLI 0.177.3，以 Go、SQLite 和 HTML5 Canvas 完成四期 MMORPG 原型《漂流島 Online》。歷時 90 分鐘，38 次呼叫共用 31.47M tokens，提示快取命中率 94.3%。Go 套件 8/8 通過 `go test -race ./...`，雙客戶端瀏覽器試玩也通過。
-- **離線自檢**。146/146 通過。執行 `python3 -IB -m unittest discover -s .auto_dev/tests -v` 使用假 CLI，不消耗模型額度。
+- **離線自檢**。155/155 通過。執行 `python3 -IB -m unittest discover -s .auto_dev/tests -v` 使用假 CLI，不消耗模型額度。
 
 ## 文件
 

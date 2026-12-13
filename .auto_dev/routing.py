@@ -101,11 +101,16 @@ def classify(phase, tasks, spec, roots, changed=()):
         (root for root in roots if re.search(
             r"(?<![\w./-])(?:\./)?" + re.escape(unicodedata.normalize("NFC", root).casefold().rstrip("/"))
             + r"(?=/|[^\w.-]|$|\.(?:\s|$))", prose, re.ASCII)), None)
-    evidence = "\n".join([prose, *paths])
     if declared == "docs":
-        # The conventional filename alone does not request architectural design.
-        evidence = re.sub(r"\barchitecture\.md\b", "", evidence, flags=re.I)
-    inferred = detect(evidence)
+        # Ignore listed filenames in prose and the diff, but keep protected roots and
+        # independent risk signals (including unlisted paths) visible.
+        docs = {unicodedata.normalize("NFC", p).casefold() for p in phase["doc_paths"]}
+        paths = [p for p in paths if unicodedata.normalize("NFC", p).casefold() not in docs]
+        names = docs | {p.rsplit("/", 1)[-1] for p in docs}
+        pattern = "|".join(re.escape(name) for name in sorted(names, key=len, reverse=True))
+        prose = re.sub(r"(?<![\w./-])(?:\./)?(?:" + pattern + r")(?![\w/-]|\.[\w.-])",
+                       " ", prose, flags=re.ASCII)
+    inferred = detect("\n".join([prose, *paths]))
     if phase.get("builders") and inferred == "bugfix" and phase_hint != "bugfix":
         # A local fix raises only the owning partition. Expert or high-risk work raises all.
         inferred = phase_hint
@@ -179,18 +184,22 @@ def choose(h, state, role, job_id=None):
         return use("advisor_plan", "high")
     if role != "builder":
         return use(role, reason="independent gate" if role != "planner" else "phase plan")
-    if (state.get("stage") in ("advisor_build", "advisor_build_in_flight")
-            or state.get("reviews", 0) >= 2 or state.get("verify_failures", 0) >= 2):
+    phase = h.phases[h.phase_ids.index(state["phase"])]
+    advisor_build = state.get("stage") in ("advisor_build", "advisor_build_in_flight")
+    repair = state.get("feedback") or state.get("verify_failures") or state.get("reviews")
+    # The isolated Markdown boundary follows the configured phase even after risk escalation.
+    if phase.get("task_type") == "docs":
+        if advisor_build or repair or state.get("build_sessions"):
+            return use("builder", "high", "isolated Markdown repair")
+        return use("builder", "medium", "isolated Markdown edit")
+    if advisor_build or state.get("reviews", 0) >= 2 or state.get("verify_failures", 0) >= 2:
         return use("advisor_triage", "xhigh", "escalated repair")
     if kind == "high_risk":
         return use("advisor_triage", "xhigh")
     if tier == "astra":
         return use("advisor_plan", "high")
-    if state.get("feedback") or state.get("verify_failures") or state.get("reviews"):
+    if repair:
         return use("builder", "high", "repair after feedback")
-    phase = h.phases[h.phase_ids.index(state["phase"])]
-    if kind == "docs" and phase.get("doc_paths"):
-        return use("builder", "medium", "isolated Markdown edit")
     for job in phase.get("builders", []):
         if job["id"] == job_id and detect(job["task"]) == "bugfix":
             return use("builder", "high", "partition bugfix")

@@ -1,8 +1,10 @@
 """Real dispatcher, local Git fixtures, fake Codex. Never spend model quota."""
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import test_harness
 
@@ -85,13 +87,90 @@ class DynamicDispatchTests(unittest.TestCase):
         self.assertFalse(self.flags("final"))
 
     def test_invalid_or_unresolved_investigation_never_starts_a_writer(self):
-        for decisions in ({LUNA: "skip"}, {LUNA: "escalate", SOL: "escalate", ASTRA: "escalate"}):
+        for decisions, expected_calls in (({LUNA: "skip"}, 2),
+                                          ({LUNA: "escalate", SOL: "escalate", ASTRA: "escalate"}, 3)):
             with self.subTest(decisions=decisions):
                 self.fixture()
                 self.invoke("run", expected=2, FAKE_INVESTIGATION=json.dumps(decisions))
                 self.assertFalse(self.flags("build"))
-                self.assertEqual(len(self.h._calls(self.root)), len(decisions))
+                self.assertEqual(len(self.h._calls(self.root)), expected_calls)
                 self.assertFalse(self.h._full_state(self.root)["retryable"])
+
+    def test_format_repairs_reuse_schema_and_only_count_valid_review_rounds(self):
+        self.fixture()
+        bad = {"Investigate": '{"decision":"ready","notes":""}', "Write": " ",
+               "Gate": '{"decision":"approve","findings":"ok"}', "Implement": "",
+               "Review": "bad json", "Plan the next repair": '{"decision":"repair","findings":""}',
+               "Re-review": '{"decision":"approve"}', "Final review": "[]"}
+        self.invoke("run", FAKE_BAD_ONCE=json.dumps(bad), FAKE_CODEX_MODE="reject_once",
+                    AUTO_DEV_MAX_REVIEW_ROUNDS="1")
+        state = self.h._full_state(self.root)
+        calls = self.h._calls(self.root)
+        self.assertEqual((state["phase_cli_calls"], len(state["usage"]), len(calls)), (16, 16, 16))
+        self.assertEqual((state["reviews"], state["advisor_attempt"]), (2, 1))
+        self.assertEqual(len(self.flags("build")), 2)
+        review = ["decision", "findings", "blocked_criteria", "backlog"]
+        for prefix, error, fields in (
+            ("Investigate", "Invalid investigation decision or notes", ["decision", "notes"]),
+            ("Write", "planner returned no final message", None),
+            ("Gate", "Invalid decision receipt: unexpected or missing fields", ["decision", "findings", "amendments"]),
+            ("Review", "Invalid decision receipt (non-JSON): Expecting value: line 1 column 1 (char 0)", review),
+            ("Plan the next repair", "Invalid decision receipt: missing explanation", ["decision", "findings"]),
+            ("Re-review", "Invalid decision receipt: missing findings string", review),
+            ("Final review", "Invalid decision receipt: []", review),
+        ):
+            with self.subTest(prefix=prefix):
+                first, retry = [c for c in calls if c["prompt_head"].startswith(prefix)]
+                self.assertEqual(first["prompt_head"], retry["prompt_head"])
+                self.assertIn(error, retry["prompt_tail"])
+                self.assertEqual(self.h._cli_flags(first), self.h._cli_flags(retry))
+                for call in (first, retry):
+                    args = call["args"]
+                    self.assertIn("read-only", args)
+                    if fields is None:
+                        self.assertNotIn("--output-schema", args)
+                    else:
+                        schema = json.loads(Path(args[args.index("--output-schema") + 1]).read_text())
+                        self.assertEqual(schema["required"], fields)
+                        self.assertFalse(schema["additionalProperties"])
+
+    def test_format_repair_does_not_replay_cli_errors_or_builder_failures(self):
+        for prefix in ("Investigate", "Implement Phase"):
+            with self.subTest(prefix=prefix):
+                self.fixture()
+                self.invoke("run", expected=2, FAKE_CODEX_FAIL_IF=prefix)
+                calls = [c for c in self.h._calls(self.root) if c["prompt_head"].startswith(prefix)]
+                self.assertEqual(len(calls), 1)
+                self.assertIn("CLI exited 3", self.h._full_state(self.root)["pause_reason"])
+
+    def test_format_repair_respects_cli_and_token_caps(self):
+        for limit in ({"AUTO_DEV_MAX_PHASE_CLI_CALLS": "1"}, {"AUTO_DEV_MAX_PHASE_TOKENS": "15"}):
+            with self.subTest(limit=limit):
+                self.fixture()
+                self.invoke("run", expected=2, FAKE_BAD_ONCE='{"Investigate":"bad"}', **limit)
+                self.assertEqual(len(self.h._calls(self.root)), 1)
+                self.assertIn("Reached max", self.h._full_state(self.root)["pause_reason"])
+
+    def test_go_cache_defaults_only_for_read_only_children(self):
+        for cache in (None, "/custom/cache"):
+            with self.subTest(cache=cache), patch.dict(os.environ):
+                self.fixture()
+                os.environ.pop("GOCACHE", None)
+                if cache:
+                    os.environ["GOCACHE"] = cache
+                self.invoke("run")
+                for call in self.h._calls(self.root):
+                    expected = cache if "workspace-write" in call["args"] else cache or "/tmp/go-build"
+                    self.assertEqual(call["gocache"], expected)
+
+    def test_empty_log_summary_retries_once(self):
+        self.fixture(test_cmd="python3 -c 'print(5000 * \"x\"); exit(1)'")
+        self.invoke("run", expected=2, AUTO_DEV_MAX_PHASE_CLI_CALLS="6",
+                    FAKE_BAD_ONCE='{"Summarize":""}')
+        summaries = self.h._calls(self.root)[-2:]
+        self.assertTrue(all(c["prompt_head"].startswith("Summarize") for c in summaries))
+        self.assertIn("log_summary returned no final message", summaries[1]["prompt_tail"])
+        self.assertIn("The first test failed", self.h._full_state(self.root)["feedback"])
 
     def test_repair_role_model_changes_without_expanding_reviewer_permissions(self):
         self.fixture()
