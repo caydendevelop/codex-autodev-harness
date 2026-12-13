@@ -4,7 +4,7 @@
 
 An outer harness that drives the official **Codex CLI** through fully automated development. You write a spec (`docs/SPEC.md`) and a phased task list (`TASKS.md`); the harness then plans, builds, tests, reviews and promotes one phase after another until everything is done. It is language-agnostic: Python, Go, TypeScript, Swift and Rust all work, as long as each phase's tests run with a single command.
 
-**v1.5.0-dev prerelease.** New projects use `routing` to select models by task, risk and results. Projects that omit `routing` or set `"enabled": false` keep their fixed role assignments.
+**v1.5.0 (2026-12-13).** New projects use `routing` to select models by task, risk and results. Projects that omit `routing` or set `"enabled": false` keep their fixed role assignments.
 
 | Role | Typical assignment in the new template | What it does |
 | --- | --- | --- |
@@ -34,13 +34,13 @@ Other safeguards:
 - macOS or Linux, Python 3.9+, Git
 - The official [Codex CLI](https://github.com/openai/codex), signed in with a ChatGPT subscription
 
-> v1.3 passed a real Codex CLI v0.172.0 run on Linux in a UTM VM. This prerelease has only been tested offline with a fake CLI.
+> v1.3 passed a real Codex CLI v0.172.0 run on Linux in a UTM VM. This release has only been tested offline with a fake CLI.
 
 ## Quick start
 
 ### 1. Create your project
 
-Use a fresh directory. If the default branch still has an older version, check out the reviewed v1.5.0-dev commit after cloning and before exporting.
+Use a fresh directory. If the default branch still has an older version, check out the reviewed v1.5.0 commit after cloning and before exporting.
 
 ```bash
 git clone --branch codex/astra-6-3-harness https://github.com/caydendevelop/codex-autodev-harness ~/tmp/codex-autodev-harness
@@ -166,7 +166,7 @@ An optional phase `builders` list assigns disjoint paths to 2–4 parallel build
 
 ## Validation status
 
-- **Offline prerelease tests.** `python3 -m unittest discover -s .auto_dev/tests` uses a fake Codex CLI and consumes no model quota.
+- **Offline tests.** `python3 -m unittest discover -s .auto_dev/tests` uses a fake Codex CLI and consumes no model quota.
 - **v1.3 real CLI validation.** The two-phase sample project ran to completion with Codex CLI v0.172.0 on Linux in a UTM VM. The plan gate, the final review (including one rejection and repair), the Stop Hook, and resuming after `Ctrl+C` were all exercised. The acceptance steps are in the [VM test guide](docs/HARNESS_VM_TEST_GUIDE.md).
 - **Not yet exercised**: large or non-Python projects, projects with more than two phases, the advisor's repeated-failure triage, and running directly on a macOS host.
 

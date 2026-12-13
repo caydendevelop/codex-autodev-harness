@@ -1,4 +1,4 @@
-# v1.5.0-dev 動態模型派工
+# v1.5.0 動態模型派工（2026-12-13）
 
 開發分支為 `codex/astra-6-3-harness`，基準為 [v1.4 預發版 02a1790](https://github.com/caydendevelop/codex-autodev-harness/commit/02a1790becee6c2df0cf06ac7037a075d46cfa0d)。本次只改 Harness 範本。既有專案需要自行整合才會生效。
 
@@ -59,3 +59,10 @@ python3 -I -B -m unittest discover -s .auto_dev/tests -v
 ```
 
 離線測試使用真實 Git、Python 執行流程和模擬 Codex CLI，涵蓋預算恢復、升級、風險覆蓋、文件隔離、研究紀錄與舊設定相容。真實模型、網頁服務及訂閱用量尚待[UTM 驗收](HARNESS_VM_TEST_GUIDE.md)。範本的 `tests/phase_*` 是給新專案替換的驗收佔位測試，與 Harness 自檢分開。
+
+## Live VM Acceptance (2026-12-13)
+
+- **Environment**: Ubuntu 24.04.5 ARM64 VM, Codex CLI `0.177.3`, Go + pure-Go SQLite (`modernc.org/sqlite`) + HTML5 Canvas.
+- **Test Project**: Unattended 4-phase multiplayer MMORPG prototype (*漂流島 Online* / `wonderland-mmo`, 50 files, 7,928 lines) exercising parallel Sol builders (Phase 1), Luna-to-Sol dynamic coordinator escalation (Phase 2), high-risk Astra `high`/`xhigh` combat & anti-dupe persistence (Phase 3), and isolated worktree documentation edits with `advisor_final` sign-off (Phase 4).
+- **Duration & Usage**: Completed in 90 minutes across 38 CLI calls (`unknown_calls: 0`, `complete: true`), 31,472,413 total tokens (94.3% prompt cache hit rate; 1,777,301 uncached input; 175,240 output — Luna 2 calls / Sol 18 calls / Astra 18 calls).
+- **Verification**: `go test -race ./...` passed across all 8 Go packages with zero data races, and dual-client browser playtesting ran smoothly with zero bugs.

@@ -43,7 +43,7 @@ import time
 import types
 import uuid
 
-VERSION = "1.5.0-dev"
+VERSION = "1.5.0"
 SELF_DIR = Path(__file__).resolve().parent
 
 

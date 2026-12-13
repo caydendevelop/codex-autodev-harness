@@ -1,6 +1,6 @@
-# Codex AutoDev Harness（v1.5.0-dev）｜使用指南與 Sample Project
+# Codex AutoDev Harness（v1.5.0）｜使用指南與 Sample Project
 
-本預發版適用於 macOS 或 Linux，需 Python 3.9+、Git 及以 ChatGPT 訂閱登入的官方 Codex CLI。新增功能目前僅有離線假 CLI 測試，真實 VM 驗收紀錄屬 v1.3。
+本版本適用於 macOS 或 Linux，需 Python 3.9+、Git 及以 ChatGPT 訂閱登入的官方 Codex CLI。新增功能目前僅有離線假 CLI 測試，真實 VM 驗收紀錄屬 v1.3。
 
 ## 1. 這套 Harness 是甚麼
 
@@ -17,7 +17,7 @@ Harness 依專案設定規劃、實作和驗證各期工作。
 | `.auto_dev/research.py` | 驗證公開查詢、CLI 搜尋事件及引用網址。 |
 | `.auto_dev/queue_runner.py` | 管理明確加入本機佇列的專案，見 4.4。 |
 
-### 角色分工（v1.5.0-dev）
+### 角色分工（v1.5.0）
 
 新範本啟用 `routing`，會按任務類型、調查結果和驗證紀錄選擇模型。**只有 `builder` 可寫入工作區，限用 Sol 或 Astra**。舊專案若未設定 `routing` 或已關閉 `enabled`，仍按原有角色使用固定模型，Builder 同樣受此限制。詳見 [4.5](#45-任務分類與網頁研究) 和 [v1.5 改動報告](CHANGES-v1.5.md)。
 
@@ -80,7 +80,7 @@ Harness 依專案設定規劃、實作和驗證各期工作。
 
 ## 2. 第一步：零額度離線自檢（不呼叫任何雲端模型）
 
-先在新目錄取得要驗收的提交，再執行離線測試。若預設分支尚未包含預發版，請先切換至已核對的 v1.5.0-dev 提交。
+先在新目錄取得要驗收的提交，再執行離線測試。若預設分支尚未包含 v1.5.0，請先切換至已核對的 v1.5.0 提交。
 
 ```bash
 mkdir -p ~/tmp/harness-selftest
@@ -98,7 +98,7 @@ python3 -m unittest discover -s .auto_dev/tests -v
 
 ### 3.1 建立 Sample Project 並初始化 Git
 
-使用新目錄，避免覆寫舊專案。`master` 放乾淨基準，開發在 `feat/auto-dev` 進行。下例沿用第 2 節的來源，匯出前請確認已在要驗收的 v1.5.0-dev 提交。
+使用新目錄，避免覆寫舊專案。`master` 放乾淨基準，開發在 `feat/auto-dev` 進行。下例沿用第 2 節的來源，匯出前請確認已在要驗收的 v1.5.0 提交。
 
 ```bash
 mkdir -p ~/src
@@ -427,7 +427,7 @@ python3 -I .auto_dev/queue_runner.py watch --once
 
 `status` 的 `usage` 顯示本期按角色、模型統計的輸入、輸出及快取。`total_tokens` 為已知 input 與 output 之和，快取命中是 input 的一部分。`unknown_calls` 包括欠缺用量的舊呼叫。`remaining_tokens` 在停用或用量不明時為 `null`。啟用門檻後，每次呼叫或並行批次開始前核對，達標或總量未知會暫停。已派出的單次或整批工作可超額。
 
-升級到 v1.5.0-dev 時先核對變更，保留專案自己的測試、模型與設定。加入 `routing` 前，核對各模型與推理級別能否使用。進行中的專案沿用既有 `pin` 流程，舊呼叫缺失的用量會留作未知。下列 5.3、5.4 為歷史升級步驟。
+升級到 v1.5.0 時先核對變更，保留專案自己的測試、模型與設定。加入 `routing` 前，核對各模型與推理級別能否使用。進行中的專案沿用既有 `pin` 流程，舊呼叫缺失的用量會留作未知。下列 5.3、5.4 為歷史升級步驟。
 
 ### 5.3 從 v1.2.3 升級到 v1.3
 
@@ -451,13 +451,13 @@ python3 -I .auto_dev/queue_runner.py watch --once
 
 * 當期測試仍由 Builder 撰寫，覆蓋是否足夠只由 Reviewer 判斷；`test_paths` 只保護已升階各期的測試。
 * repo 內的 `orchestrator.py` 位於 Builder 可寫範圍：執行中的 orchestrator 會在每次 Builder 結束後立刻偵測改動，但若偵測到後未還原就重新啟動，跑的就是被改過的程式。需要時改用 4.3 的工作區外可信副本。
-* v1.3 曾在 macOS 上的 UTM Linux VM 用 Codex CLI v0.172.0 跑完兩期範例。v1.5.0-dev、直接在 macOS 宿主執行及大型專案仍待實測。
+* v1.3 曾在 macOS 上的 UTM Linux VM 用 Codex CLI v0.172.0 跑完兩期範例。v1.5.0、直接在 macOS 宿主執行及大型專案仍待實測。
 
 ### 5.7 真實 Codex CLI 驗收清單
 
 逐步操作、可直接複製的檢查指令與結果回報表見 [`HARNESS_VM_TEST_GUIDE.md`](HARNESS_VM_TEST_GUIDE.md)。
 
-請在預發版的確切提交上完整驗收，另外記錄模型、CLI 版本和用量欄位。
+請在 v1.5.0 的確切提交上完整驗收，另外記錄模型、CLI 版本和用量欄位。
 
 1. **結果**。成功呼叫優先讀取 `result.txt`，缺檔時從 JSONL 的最後一則 `agent_message` 取答覆，舊 CLI 的純文字輸出仍可用。核對計畫沒有混入事件或 stderr。
 2. **`cli.log` 格式與 v1.2.2 相同**：stdout、`--- STDERR ---`、stderr。

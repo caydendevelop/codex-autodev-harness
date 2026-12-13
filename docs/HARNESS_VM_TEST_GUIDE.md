@@ -1,6 +1,6 @@
-# Codex AutoDev Harness v1.5.0-dev｜UTM VM 真實 Codex CLI 驗收指南
+# Codex AutoDev Harness v1.5.0｜UTM VM 真實 Codex CLI 驗收指南
 
-本預發版目前只用假 CLI 離線驗證。以下以兩期 Python 待辦清單專案記錄真實 CLI 的驗收步驟。
+本版本目前只用假 CLI 離線驗證。以下以兩期 Python 待辦清單專案記錄真實 CLI 的驗收步驟。
 
 2026-12-01 的 UTM Linux VM 實測使用 v1.3 和 Codex CLI v0.172.0，歷史結果見 [v1.3 第 8 節](CHANGES-v1.3.md)。
 
@@ -44,7 +44,7 @@ mkdir -p ~/tmp
 git clone --branch codex/astra-6-3-harness https://github.com/caydendevelop/codex-autodev-harness ~/tmp/harness-selftest
 ```
 
-切換到要驗收的 v1.5.0-dev 提交，記錄 `git -C ~/tmp/harness-selftest rev-parse HEAD`、CLI 版本及帳戶可用的模型與推理級別。若 checkout 仍是舊版，先取得預發版再繼續。
+切換到要驗收的 v1.5.0 提交，記錄 `git -C ~/tmp/harness-selftest rev-parse HEAD`、CLI 版本及帳戶可用的模型與推理級別。若 checkout 仍是舊版，先取得 v1.5.0 再繼續。
 
 ```bash
 cd ~/tmp/harness-selftest && python3 -m unittest discover -s .auto_dev/tests
@@ -182,7 +182,7 @@ python3 -I .auto_dev/orchestrator.py status
 python3 -I .auto_dev/orchestrator.py routes
 ```
 
-`status` 應顯示 `"initialized": false` 與 `"harness_version": "1.5.0-dev"`。若狀態屬其他專案，先核對路徑與分支。移動過的專案用 `adopt`，原路徑殘留的舊狀態才用 `reset --yes` 封存。
+`status` 應顯示 `"initialized": false` 與 `"harness_version": "1.5.0"`。若狀態屬其他專案，先核對路徑與分支。移動過的專案用 `adopt`，原路徑殘留的舊狀態才用 `reset --yes` 封存。
 
 記下 `routes` 的初始派工。這份範例啟用動態選擇，沒有設定網頁研究。確認模型與額度合適後再開始。
 
@@ -335,7 +335,7 @@ cd ~/src/sample-todo-autodev && git status --short
 
 **預期**：若 Codex 在輸出開頭印出 sandbox 設定，這些角色都應是 `read-only`（沒印出就略過這部分，記為「無法從輸出確認」）。`git status` 只出現實作檔（`todo_cli.py`）、測試（`tests/phase_01/`、`tests/phase_02/`）與 `TASKS.md`，沒有其他意外檔案。
 
-### 第 11 項：用量與預發版選用功能
+### 第 11 項：用量與 v1.5.0 選用功能
 
 逐期保存 `python3 -I .auto_dev/orchestrator.py status` 的 `usage`。對照本機 `cli.stdout.log` 的 `turn.completed`，確認輸入加輸出等於已知總量，快取計入輸入一次。停用上限或用量未知時，`remaining_tokens` 應為 `null`。另在新範例用 `AUTO_DEV_MAX_PHASE_TOKENS=1` 檢查派工前暫停，單次或整批可超額。用量無法判定時，啟用門檻亦應暫停。
 

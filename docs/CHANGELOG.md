@@ -2,7 +2,7 @@
 
 完整改動報告見 [v1.5](CHANGES-v1.5.md)、[v1.3](CHANGES-v1.3.md)、[v1.2.3](CHANGES-v1.2.3.md)。
 
-## v1.5.0-dev（預發版）
+## v1.5.0（2026-12-13）
 
 - 新範本開啟 `routing`，可用 `python3 -I .auto_dev/orchestrator.py routes` 離線預覽。未設定或停用時沿用固定角色模型。
 - 只有 `builder` 角色可寫入工作區，限用 Sol 或 Astra，涵蓋文件、分片、重試和固定模式。`routes` 和執行前檢查會拒絕 Luna、Terra 或未知家族，不會自動換模型。

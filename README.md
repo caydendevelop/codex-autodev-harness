@@ -4,7 +4,7 @@
 
 用官方 **Codex CLI** 全自動開發軟體的外層 harness：你寫好規格（`docs/SPEC.md`）和分期任務清單（`TASKS.md`），它就一期一期地規劃、實作、測試、審查並升階，直到全部完成。harness 與語言無關，Python、Go、TypeScript、Swift、Rust 都能用，只要每期能用一行指令跑測試。
 
-**v1.5.0-dev 預發版**。新範本啟用 `routing`，按每期任務、風險和執行結果選模型。舊專案若沒有 `routing` 或設定 `"enabled": false`，仍按角色使用固定模型。
+**v1.5.0（2026-12-13）**。新範本啟用 `routing`，按每期任務、風險和執行結果選模型。舊專案若沒有 `routing` 或設定 `"enabled": false`，仍按角色使用固定模型。
 
 | 角色 | 新範本常見安排 | 做什麼 |
 | --- | --- | --- |
@@ -34,13 +34,13 @@
 - macOS 或 Linux、Python 3.9 以上、Git
 - 官方 [Codex CLI](https://github.com/openai/codex)，以 ChatGPT 訂閱登入
 
-> v1.3 在 UTM Linux VM 通過真實 Codex CLI v0.172.0 驗收。本預發版目前只用假 CLI 做離線驗證。
+> v1.3 在 UTM Linux VM 通過真實 Codex CLI v0.172.0 驗收。本版本目前只用假 CLI 做離線驗證。
 
 ## 快速上手
 
 ### 1. 建立專案
 
-請使用新目錄，先確認來源是要驗收的 v1.5.0-dev 提交。若預設分支仍為舊版，clone 後先切換到已核對的提交，再匯出。
+請使用新目錄，先確認來源是要驗收的 v1.5.0 提交。若預設分支仍為舊版，clone 後先切換到已核對的提交，再匯出。
 
 ```bash
 git clone --branch codex/astra-6-3-harness https://github.com/caydendevelop/codex-autodev-harness ~/tmp/codex-autodev-harness
@@ -168,7 +168,7 @@ AUTO_DEV_MAX_PHASE_CLI_CALLS=30 AUTO_DEV_MAX_ADVISOR_ATTEMPTS=8 python3 -I .auto
 
 ## 驗證狀態
 
-- **預發版離線自檢**。`python3 -m unittest discover -s .auto_dev/tests` 使用假 CLI，不消耗額度。
+- **離線自檢**。`python3 -m unittest discover -s .auto_dev/tests` 使用假 CLI，不消耗額度。
 - **v1.3 歷史實測**：在 macOS 上 UTM VM 內的 Linux、Codex CLI v0.172.0 跑完兩期範例專案；計畫把關、終審（包含一次終審退修與修補）、Stop Hook、`Ctrl+C` 後續跑都已實測。驗收步驟見 [VM 測試指南](docs/HARNESS_VM_TEST_GUIDE.md)。
 - **尚未實測**：大型或非 Python 專案、超過兩期的專案、重複出錯時的 advisor 分診、直接在 macOS 主機上執行。
 
